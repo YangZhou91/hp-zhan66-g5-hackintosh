@@ -73,6 +73,10 @@
 
 This EFI targets the 14-inch Intel HP ZHAN 66 Pro G5 with an HP 8979 system board, a Core i5-1240P, and Iris Xe graphics (`8086:46A6`). It is intended to boot an existing installation of macOS Tahoe 26.7.3 (`25G342`). [HP specifications](https://support.hp.com/ca-en/document/ish_6000404-6000449-16) · [HP community report for board 8979](https://h30471.www3.hp.com/t5/bi-ji-ben-dian-nao/zhan66wu-daii5-1240P-ban-dai-ji-hao-dian-hen-kuai/m-p/1163954)
 
+The closest international counterpart is the **HP ProBook 440 14-inch G9**. HP lists both laptops under the regulatory model `HSN-Q32C-4`. [HP declaration of conformity](https://device.report/m/371a530003226fc7c47ac219b912fea30141d2758d0fd68ad0a0b2ed5b41fcdb.pdf#page=1)
+
+For the i5-1240P configuration with integrated graphics, HP lists system-board spare `N03342-xx1` for the ZHAN 66 and `N01274-xx1` for the ProBook 440 G9. Check the board, ACPI tables, and USB port map before reusing this EFI on a ProBook. [ZHAN 66 service guide](https://kaas.hpcloud.hp.com/pdf-public/pdf_5825055_en-US-1.pdf) · [ProBook 440 G9 service guide](https://kaas.hpcloud.hp.com/pdf-public/pdf_5802591_en-US-1.pdf)
+
 ### Hardware status
 
 Tested on the HP 8979 reference laptop on December 13–14, 2026. The results cover internal SSD boots and USB test EFI configurations. The public EFI is still awaiting a separate USB boot test.
