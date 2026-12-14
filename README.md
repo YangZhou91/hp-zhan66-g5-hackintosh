@@ -1,6 +1,6 @@
 # HP ZHAN 66 Pro 14 G5 OpenCore EFI
 
-[简体中文](#简体中文) · [English](#english)
+[简体中文](#简体中文) · [English](#english) · [关于本机 / About This Mac](#about-this-mac)
 
 ## 简体中文
 
@@ -8,20 +8,23 @@
 
 ### 功能状态
 
-以下结果来自参考机器上正在运行的系统，核对日期为 2026-12-14。仓库中的脱敏 EFI 已通过静态校验，仍待从 U 盘实际启动验证。
+2026-12-14 在 HP 8979 参考机的现有 Tahoe 26.7.3 系统上验证。公开版 EFI 仍待 U 盘启动实测。
 
-| 项目 | 状态 | 说明 |
-| --- | --- | --- |
-| 内屏和核显加速 | 可用 | 内屏 1920 × 1080 @ 60 Hz，系统报告 Metal 2。依赖 WhateverXe 和系统内的 WhateverXe Graphics。 |
-| Intel Wi-Fi | 可用 | `en0` 已连接并承担默认网络路由，加载 ForbiddenItlwm。 |
-| 电池状态 | 可用 | 系统能读出电量、充放电状态和预计剩余时间。 |
-| 键盘和触控板 | 已识别 | PS/2 键盘与 I²C 多点触控均已注册。快捷键和全部手势待验证。 |
-| 扬声器、耳机和内置麦克风 | 已识别 | 系统内的 VoodooHDA-SOF 提供这些端点，扬声器已选为默认输出。试听、耳机插拔和录音质量待验证。 |
-| 蓝牙、AirDrop 和接力 | 部分验证 | 蓝牙控制器已开启，BTLEAdvFixup 和 AWDL 已加载。蓝牙音频、AirDrop 双向传输和接力待验证。 |
-| 摄像头和 USB | 已识别 | 系统识别 HP HD Camera 和 USB 2/3 控制器端口。摄像头画面及各外部接口的速率待验证。 |
-| 有线网、HDMI、USB-C 视频输出 | 待验证 | 系统识别有线网接口。网线传输、外接屏及热插拔待验证。 |
-| 睡眠和唤醒 | 有已知问题 | 日志确认能进入 Deep Idle 并唤醒，也记录过 `0x0000001F` 固件睡眠失败。多轮合盖、长时间待机和唤醒后内屏稳定性待验证。 |
-| CPU 核心数显示 | 有已知问题 | macOS 报告 4 个物理核和 16 个逻辑线程，i5-1240P 的标称规格是 12 核 16 线程。 |
+| 已验证项 | 实测结果 |
+| --- | --- |
+| 内屏与核显 | 内屏以 1920 × 1080、60 Hz 显示，macOS 报告 Iris Xe 支持 Metal 2。 |
+| Intel Wi-Fi | `en0` 已连接，且通过该接口完成 HTTPS 请求。 |
+| 电池 | 拔电和接电时分别读到了放电和充电状态，以及电量和预计剩余时间。 |
+| 空闲睡眠和唤醒 | 本次开机记录到一次空闲睡眠和一次从 Deep Idle 唤醒。 |
+
+**已知问题**
+
+- 早期睡眠测试出现过 `0x0000001F` 固件错误。反复合盖、长时间待机及唤醒后内屏的稳定性仍待实测。
+- macOS 报告 4 个物理核和 16 个逻辑线程。i5-1240P 的标称规格为 12 核 16 线程。
+
+**已识别设备**
+
+系统识别 PS/2 键盘、I²C 触控板、扬声器和耳麦接口、内置麦克风、蓝牙控制器、HP HD Camera、USB 端口和有线网卡。音频收发、AirDrop、接力、摄像头画面、外接显示器和各端口的表现留待实测。
 
 ### 填写 SMBIOS
 
@@ -46,20 +49,23 @@ This EFI targets the 14-inch Intel HP ZHAN 66 Pro G5 with an HP 8979 system boar
 
 ### Hardware status
 
-These observations were recorded on the running reference laptop on December 14, 2026. The public EFI passed static validation and is still awaiting a USB boot test.
+Tested on December 14, 2026, using the existing Tahoe 26.7.3 installation on the HP 8979 reference laptop. The public EFI is still awaiting a USB boot test.
 
-| Feature | Status | Notes |
-| --- | --- | --- |
-| Internal display and GPU acceleration | Working | The internal panel runs at 1920 × 1080 at 60 Hz, and macOS reports Metal 2. Requires WhateverXe and WhateverXe Graphics on the macOS installation. |
-| Intel Wi-Fi | Working | `en0` was connected and carried the default network route with ForbiddenItlwm loaded. |
-| Battery status | Working | macOS reports the battery level, charging or discharging state, and estimated time remaining. |
-| Keyboard and trackpad | Detected | The PS/2 keyboard and I²C multitouch trackpad register. Function keys and the full gesture set still need testing. |
-| Speakers, headphones, and internal microphone | Detected | VoodooHDA-SOF on the macOS installation exposes these endpoints, and the speakers are selected as the default output. Playback, headphone hot-plug, and recording quality still need testing. |
-| Bluetooth, AirDrop, and Handoff | Partially verified | The Bluetooth controller is on, and BTLEAdvFixup and AWDL are active. Bluetooth audio, two-way AirDrop, and Handoff still need testing. |
-| Webcam and USB | Detected | macOS detects the HP HD Camera and USB 2/3 controller ports. Video capture and per-port external USB speeds still need testing. |
-| Ethernet, HDMI, and USB-C video | Untested | macOS detects the Ethernet interface. Wired networking, external displays, and hot-plug still need testing. |
-| Sleep and wake | Known issue | Logs confirm entry into Deep Idle and successful wakes. They also record firmware sleep failures (`0x0000001F`). Repeated lid cycles, extended standby, and internal panel wake reliability still need testing. |
-| CPU core count | Known issue | macOS reports four physical cores and 16 logical threads. The i5-1240P is specified as a 12-core, 16-thread processor. |
+| Verified feature | Test result |
+| --- | --- |
+| Internal display and graphics | The internal display runs at 1920 × 1080 at 60 Hz, and macOS reports Metal 2 support for Iris Xe. |
+| Intel Wi-Fi | `en0` was connected and completed an HTTPS request. |
+| Battery | macOS reported discharging on battery power and charging on AC, along with the battery level and estimated time remaining. |
+| Idle sleep and wake | The current boot log records one idle sleep and one wake from Deep Idle. |
+
+**Known issues**
+
+- Earlier sleep tests logged the firmware error `0x0000001F`. Repeated lid cycles, extended standby, and internal panel wake reliability still need testing.
+- macOS reports four physical cores and 16 logical threads. The i5-1240P is specified as a 12-core, 16-thread processor.
+
+**Detected devices**
+
+macOS detects the PS/2 keyboard, I²C trackpad, speakers and headset jack, internal microphone, Bluetooth controller, HP HD Camera, USB ports, and Ethernet interface. Audio playback and recording, AirDrop, Handoff, video capture, external displays, and per-port behavior still need testing.
 
 ### Set up SMBIOS
 
@@ -77,3 +83,9 @@ Open `PlatformInfo → Generic` in `EFI/OC/config.plist` and keep `MacBookPro16,
 - The ACPI tables, USB map, and main drivers come from the reference laptop. The WhateverXe 0.8.3, ForbiddenItlwm, and S0ixStandby binaries match the ones loaded on that laptop. The WhateverXe binary differs from the upstream release of the same version. [WhateverXe](https://github.com/b00t0x/WhateverXe) · [ForbiddenItlwm](https://github.com/retropineaple/ForbiddenItlwm) · [S0ixStandby](https://github.com/labrouss/S0ixStandby)
 - GPU acceleration and SOF audio require WhateverXe Graphics and VoodooHDA-SOF installed on the target macOS system, respectively. A clean installation requires separate macOS installation media and the appropriate system drivers. [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics) · [VoodooHDA-SOF](https://github.com/new-green/VoodooHDA-SOF)
 - The configuration passed `plutil` and the matching `ocvalidate`. The checks covered eight ACPI tables, 27 enabled kext entries, and three UEFI drivers.
+
+## About This Mac
+
+![关于本机，序列号已遮盖 / About This Mac with the serial number redacted](about-this-mac.png)
+
+macOS 显示当前配置的 `MacBookPro16,2` 机型。 / macOS shows the configured `MacBookPro16,2` model.
