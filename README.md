@@ -26,6 +26,24 @@
 
 系统识别 PS/2 键盘、I²C 触控板、扬声器和耳麦接口、内置麦克风、蓝牙控制器、HP HD Camera、USB 端口和有线网卡。音频收发、AirDrop、接力、摄像头画面、外接显示器和各端口的表现留待实测。
 
+### 已合入的修复
+
+| 修复项 | EFI 配置与实测结果 |
+| --- | --- |
+| Iris Xe 核显加速和内屏接管 | 使用本机适配的 WhateverXe 0.8.3、`SSDT-PNLF` 和 eDP 参数，配合系统内的 WhateverXe Graphics。参考机内屏正常显示，macOS 报告 Metal 2。 |
+| 内屏亮度快捷键 | 加入 `BrightnessKeys.kext`。参考机已加载驱动，亮度键实际增减仍待实测。 |
+| I²C 触控板兼容性 | 使用 VoodooI2C、VoodooI2CHID 和轮询参数 `-vi2c-force-polling`。参考机已注册 I²C 多点触控设备。 |
+| 电池电量与充电状态 | 使用 HP 8979 的 EC 表及 `ECEnabler`、`SMCBatteryManager`。已实测充电和放电状态及电量读数。 |
+| AX211 Wi-Fi | 用适配 Tahoe 的 `ForbiddenItlwm` 替代 `itlwm`。已通过 Wi-Fi 完成 HTTPS 请求。 |
+| AX211 蓝牙与连续互通 | 使用独立的 `IntelBluetoothFirmware`、`BlueToolFixup` 和 `BTLEAdvFixup`，并启用 AWDL。参考机观察到蓝牙控制器、BLE 钩子及 AWDL 信道，AirDrop 和接力仍待端到端测试。 |
+| RTC/AWAC 与校验和 | 保留 HP 8979 的 `SSDT-RTCAWAC`，加入 `DisableRtcChecksum`，用于保护 AppleRTC 的主校验和。RTC 在多次关机重启后的表现仍待单独复测。 [Dortania RTC 说明](https://dortania.github.io/OpenCore-Post-Install/misc/rtc.html) |
+| S0ix 睡眠和内屏恢复 | 加入 `S0ixStandby`、`SSDT-DEEPIDLE` 及 WhateverXe 的图形上下文恢复和 eDP 链路训练参数。参考机记录到 Deep Idle 唤醒，内屏反复唤醒的稳定性仍待实测。 |
+| 开盖唤醒 | 加入 HP EC 开盖唤醒表 `SSDT-LIDWAKE`。参考机日志记录过与机盖事件相关的 Deep Idle 唤醒。 |
+| 扬声器、耳麦接口和内置麦克风 | EFI 启用 SOF 音频选项，目标系统需另装 VoodooHDA-SOF。扬声器、耳机、耳麦麦克风和内置麦克风端点已识别，实际音频收发仍待实测。 |
+| 混合核心启动与超线程 | 使用含 AMP 拓扑修复的 OpenCore 构建、`ProvideCurrentCpuInfo` 和 `CpuTopologyRebuild`。参考机可启动并报告 16 个逻辑线程，物理核计数仍显示为 4。 [OpenCore 上游修复](https://github.com/acidanthera/OpenCorePkg/commit/8087e27) |
+| 处理器名称显示 | 通过 `RestrictEvents` 设置 `Intel Core i5-1240P`。「关于本机」已显示对应型号。 |
+| HP 8979 USB 端口和供电映射 | 使用实机生成的 `UTBMap`、`USBToolBox` 和 `SSDT-USBX`。系统已识别 USB 端口，各外部接口的速率和供电仍待实测。 |
+
 ### 填写 SMBIOS
 
 打开 `EFI/OC/config.plist` 的 `PlatformInfo → Generic`，保留 `MacBookPro16,2`。填写自己的 `SystemSerialNumber`、`MLB`、`SystemUUID` 和 6 字节 `ROM`。同一台机器已有可用 EFI 时，可从自己的配置复制这四项。首次配置可按 OpenCore 指南生成。 [OpenCore PlatformInfo 指南](https://dortania.github.io/OpenCore-Install-Guide/config-laptop.plist/ice-lake.html#platforminfo)
@@ -66,6 +84,24 @@ Tested on December 14, 2026, using the existing Tahoe 26.7.3 installation on the
 **Detected devices**
 
 macOS detects the PS/2 keyboard, I²C trackpad, speakers and headset jack, internal microphone, Bluetooth controller, HP HD Camera, USB ports, and Ethernet interface. Audio playback and recording, AirDrop, Handoff, video capture, external displays, and per-port behavior still need testing.
+
+### Fixes included
+
+| Fix | EFI change and test result |
+| --- | --- |
+| Iris Xe acceleration and internal panel handoff | Uses the machine-specific WhateverXe 0.8.3 build, `SSDT-PNLF`, and eDP options with WhateverXe Graphics installed in macOS. The reference laptop drives its internal panel, and macOS reports Metal 2. |
+| Internal display brightness keys | Adds `BrightnessKeys.kext`. The driver loads on the reference laptop. Brightness changes from the keys still need testing. |
+| I²C trackpad compatibility | Uses VoodooI2C, VoodooI2CHID, and the polling option `-vi2c-force-polling`. The reference laptop registers the I²C multitouch device. |
+| Battery level and charging status | Uses the HP 8979 EC table, `ECEnabler`, and `SMCBatteryManager`. Battery level, charging, and discharging were observed. |
+| AX211 Wi-Fi | Replaces `itlwm` with the Tahoe build of `ForbiddenItlwm`. An HTTPS request completed over Wi-Fi. |
+| AX211 Bluetooth and Continuity | Uses separate `IntelBluetoothFirmware`, `BlueToolFixup`, and `BTLEAdvFixup` drivers and enables AWDL. The controller, BLE hook, and AWDL channel were observed. AirDrop and Handoff still need end-to-end tests. |
+| RTC/AWAC and RTC checksum | Retains the HP 8979 `SSDT-RTCAWAC` and adds `DisableRtcChecksum` to protect the primary AppleRTC checksum. RTC behavior across repeated shutdowns and reboots still needs a dedicated test. [Dortania RTC documentation](https://dortania.github.io/OpenCore-Post-Install/misc/rtc.html) |
+| S0ix sleep and internal panel recovery | Adds `S0ixStandby`, `SSDT-DEEPIDLE`, and WhateverXe options for graphics context recovery and eDP link training. Deep Idle wakes were logged. Internal panel stability over repeated wakes still needs testing. |
+| Wake on lid open | Adds the HP EC wake table `SSDT-LIDWAKE`. Reference logs include Deep Idle wakes associated with lid events. |
+| Speakers, headset jack, and built-in microphone | Enables the SOF audio options in EFI. VoodooHDA-SOF must be installed in the target macOS system. The speaker, headphones, headset microphone, and built-in microphone endpoints are detected. Playback and recording still need testing. |
+| Hybrid CPU boot and Hyper-Threading | Uses an OpenCore build with the AMP topology fix, `ProvideCurrentCpuInfo`, and `CpuTopologyRebuild`. The reference laptop boots and reports 16 logical threads. The reported physical core count is still four. [Upstream OpenCore fix](https://github.com/acidanthera/OpenCorePkg/commit/8087e27) |
+| Processor name | Sets `Intel Core i5-1240P` through `RestrictEvents`. About This Mac displays the correct processor model. |
+| HP 8979 USB port and power mapping | Uses a `UTBMap` built from this laptop, `USBToolBox`, and `SSDT-USBX`. macOS detects the USB ports. External port speeds and power delivery still need testing. |
 
 ### Set up SMBIOS
 
