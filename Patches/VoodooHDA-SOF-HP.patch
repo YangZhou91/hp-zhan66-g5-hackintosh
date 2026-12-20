@@ -1,0 +1,331 @@
+--- a/build-kext.sh
++++ b/build-kext.sh
+@@ -221,7 +221,7 @@
+     BUILD_ID="$BUILD_ID-dirty"
+   fi
+ else
+-  BUILD_ID=nogit
++  BUILD_ID=2a3a01a-hp-s0ix1
+ fi
+ /usr/libexec/PlistBuddy -c "Add :VoodooSofBuild string $BUILD_ID-$SOF_LANG" "$P"
+ # what the kext carries (plan 18.3 / V20): CI compares it with profile_tool.py manifest
+--- a/tranc/Info.plist
++++ b/tranc/Info.plist
+@@ -34,8 +34,6 @@
+ 			<true/>
+ 			<key>IOClass</key>
+ 			<string>VoodooHDADevice</string>
+-			<key>IONameMatch</key>
+-			<string>HDAS</string>
+ 			<key>IOProviderClass</key>
+ 			<string>IOPCIDevice</string>
+ 			<key>IOUserClientClass</key>
+@@ -71,58 +69,8 @@
+ 			<false/>
+ 			<key>VoodooHDAVerboseLevel</key>
+ 			<integer>0</integer>
+-		</dict>
+-		<key>VoodooHDA-HDMI</key>
+-		<dict>
+-			<key>AllowMSI</key>
+-			<true/>
+-			<key>Boost</key>
+-			<integer>0</integer>
+-			<key>CFBundleIdentifier</key>
+-			<string>org.voodoo.driver.VoodooHDA</string>
+-			<key>DisableInputMonitor</key>
+-			<true/>
+-			<key>IOClass</key>
+-			<string>VoodooHDADevice</string>
+-			<key>IOPCIClassMatch</key>
+-			<string>0x04000000&amp;0xfffc0000</string>
+ 			<key>IOPCIMatch</key>
+-			<string>0xAA001002&amp;0xfe00ffff</string>
+-			<key>IOProbeScore</key>
+-			<integer>100000</integer>
+-			<key>IOProviderClass</key>
+-			<string>IOPCIDevice</string>
+-			<key>IOUserClientClass</key>
+-			<string>VoodooHDAUserClient</string>
+-			<key>InhibitCache</key>
+-			<true/>
+-			<key>MixerValues</key>
+-			<dict>
+-				<key>PCM</key>
+-				<integer>95</integer>
+-				<key>Rec</key>
+-				<integer>95</integer>
+-				<key>iGain</key>
+-				<integer>0</integer>
+-				<key>iMix</key>
+-				<integer>95</integer>
+-			</dict>
+-			<key>NodesToPatch</key>
+-			<array/>
+-			<key>Noise</key>
+-			<integer>0</integer>
+-			<key>Vectorize</key>
+-			<true/>
+-			<key>VoodooHDAEnableHalfMicVolumeFix</key>
+-			<false/>
+-			<key>VoodooHDAEnableHalfVolumeFix</key>
+-			<false/>
+-			<key>VoodooHDAEnableMuteFix</key>
+-			<false/>
+-			<key>VoodooHDAEnableVolumeChangeFix</key>
+-			<false/>
+-			<key>VoodooHDAVerboseLevel</key>
+-			<integer>0</integer>
++			<string>0x51C88086</string>
+ 		</dict>
+ 	</dict>
+ 	<key>OSBundleLibraries</key>
+--- a/tranc/VoodooHDADevice.cpp
++++ b/tranc/VoodooHDADevice.cpp
+@@ -376,6 +376,13 @@
+ 
+ IOService *VoodooHDADevice::probe(IOService *provider, SInt32 *score)
+ {
++	// Bind the trial driver only when the test EFI opts in on this controller.
++	const auto pci = OSDynamicCast(IOPCIDevice, provider);
++	uint32_t sofEnabled = 0;
++	if (!pci || !pci->getProperty("voodoosof-test") ||
++	    !PE_parse_boot_argn("-voodoosof", &sofEnabled, sizeof(sofEnabled)))
++		return nullptr;
++
+ 	IOService *result;
+ 	UInt16 vendorId, deviceId, subVendorId, subDeviceId;
+ //	UInt32 classCode;
+@@ -1163,9 +1170,13 @@
+ 		if (!resume()) {
+ 			errorMsg("error: resume action failed\n");
+ 			result = kIOReturnError;
++		} else if (mSof) {
++			mSof->systemWake();
+ 		}
+ 	} else if (newPowerState == kIOAudioDeviceSleep) {
++		if (mSof) mSof->systemSleep();
+ 		if (!suspend()) {
++			if (resume() && mSof) mSof->systemWake();
+ 			errorMsg("error: suspend action failed\n");
+ 			result = kIOReturnError;
+ 		}
+@@ -1211,6 +1222,7 @@
+ 
+ //	logMsg("Resetting controller...\n");
+ 	if (!resetController(false)) {
++		UNLOCK();
+ 		errorMsg("error: resetController failed\n");
+ 		return false;
+ 	}
+@@ -1249,6 +1261,7 @@
+ 	logMsg("Resetting controller...\n");
+ 	if (!resetController(true)) {
+ 		errorMsg("error: resetController failed\n");
++		UNLOCK();
+ 		return false;
+ 	}
+ 
+--- a/tranc/VoodooHDASof.cpp
++++ b/tranc/VoodooHDASof.cpp
+@@ -245,6 +245,8 @@
+ 	if (PE_parse_boot_argn("voodoosofstep", &val, sizeof val) && val >= 1 && val <= kSofStepMax)
+ 		mStep = val;
+ 	mLoader.index = mIccmax.index = mDmic.index = -1;
++	mSystemSleeping = false;
++	mSleepCount = mWakeCount = mWakeFailed = 0;
+ 	mVolLevel = SOF_VOL_DEFAULT;
+ 	mNrMode = 1;
+ 	if (PE_parse_boot_argn("voodoosofnr", &val, sizeof val) && val <= 2)
+@@ -1893,9 +1895,9 @@
+  * At most SOF_MAX_RECOVERIES per boot, so a dead DSP does not cost a full boot on every start.
+  * Caller holds mLock.
+  */
+-bool VoodooHDASof::recoverDsp()
++bool VoodooHDASof::recoverDsp(bool waking)
+ {
+-	if (mStopping || mRecoveries >= SOF_MAX_RECOVERIES)	/* never reboot the DSP during stop/shutdown */
++	if (mStopping || mSystemSleeping || (!waking && mRecoveries >= SOF_MAX_RECOVERIES))	/* never reboot the DSP during stop/shutdown */
+ 		return false;
+ 	/*
+ 	 * The boot borrows VoodooHDA's SD0 and SD(ISS). Hold VoodooHDA's lock meanwhile so it cannot
+@@ -1916,19 +1918,20 @@
+ 		       mDev->mInStreamsSup);
+ 		return false;
+ 	}
+-	mRecoveries++;
+-	SOFLOG("DSP recovery %u of %u: rebooting the DSP", (unsigned)mRecoveries, (unsigned)SOF_MAX_RECOVERIES);
+-	dmicHwStop();
+-	mCapturing = mPcmParams = mTopology = false;
+-	leaveD0i3Hw();
+-	coreResetPowerDown(SOF_CORE0);
++	if (!waking) mRecoveries++;
++	if (!waking) {
++		dmicHwStop();
++		mCapturing = mPcmParams = mTopology = false;
++		leaveD0i3Hw();
++		coreResetPowerDown(SOF_CORE0);
++	}
+ 	mFwReady = false;
+ 	mIpcBroken = false;
+ 	bool ok = bootFirmware();
+ 	mDev->unlock(__FUNCTION__);
+ 	if (!ok) {
+ 		mIpcBroken = true;
+-		mRecoveriesFailed++;
++		if (!waking) mRecoveriesFailed++;
+ 		setLastError("DSP recovery failed: firmware boot");
+ 		SOFLOG("DSP recovery failed: firmware boot");
+ 		return false;
+@@ -1937,12 +1940,12 @@
+ 	if (!replayInit()) {
+ 		mTopology = false;		/* partial pipeline dies with the next power-down */
+ 		mIpcBroken = true;
+-		mRecoveriesFailed++;
++		if (!waking) mRecoveriesFailed++;
+ 		setLastError("DSP recovery failed: topology");
+ 		SOFLOG("DSP recovery failed: topology");
+ 		return false;
+ 	}
+-	mRecoveriesOk++;
++	if (!waking) mRecoveriesOk++;
+ 	SOFLOG("DSP recovery done");
+ 	armIdle();
+ 	return true;
+@@ -1951,7 +1954,7 @@
+ /* (re)start the idle countdown; idleFired checks again that nobody captures. Caller holds mLock. */
+ void VoodooHDASof::armIdle()
+ {
+-	if (!mPmEnabled || !mIdleTimer || mStopping || mD0i3 || mCaptureUsers || mIpcBroken)
++	if (!mPmEnabled || !mIdleTimer || mStopping || mSystemSleeping || mD0i3 || mCaptureUsers || mIpcBroken)
+ 		return;
+ 	mIdleTimer->setTimeoutMS(SOF_IDLE_D0I3_MS);	/* replaces a pending timeout */
+ }
+@@ -1963,7 +1966,7 @@
+ 	if (!self)
+ 		return;
+ 	IOLockLock(self->mLock);
+-	if (!self->mStopping && !self->mD0i3 && !self->mCaptureUsers && !self->mCapturing &&
++	if (!self->mSystemSleeping && !self->mStopping && !self->mD0i3 && !self->mCaptureUsers && !self->mCapturing &&
+ 	    !self->mIpcBroken && self->mFwReady && self->mTopology && self->mDsp)
+ 		self->setD0i3(true);
+ 	IOLockUnlock(self->mLock);
+@@ -2004,7 +2007,7 @@
+ 		return;
+ 	IOLockLock(self->mLock);
+ 	self->mWatchPending = 0;
+-	if (self->mStopping || !self->mDsp || !self->mCaptureUsers) {
++	if (self->mSystemSleeping || self->mStopping || !self->mDsp || !self->mCaptureUsers) {
+ 		IOLockUnlock(self->mLock);
+ 		return;
+ 	}
+@@ -2106,6 +2109,7 @@
+ 		 (unsigned)mProfile->capture.channels, (unsigned)mProfile->capture.bits,
+ 		 (unsigned)mProfile->capture.ringBytes, (unsigned)mProfile->capture.periodBytes);
+ 	struct { const char *k; UInt32 v; } n[] = {
++		{ "SystemSleeps", mSleepCount }, { "SystemWakes", mWakeCount }, { "SystemWakeFailures", mWakeFailed },
+ 		{ "BootMs", mBootMs }, { "CaptureStarts", mCaptureStarts }, { "CaptureUsers", mCaptureUsers },
+ 		{ "D0i3Entries", mD0i3Entries }, { "D0i3Exits", mD0i3Exits }, { "IpcTimeouts", mIpcTimeouts },
+ 		{ "IpcErrors", mIpcErrors }, { "Recoveries", mRecoveriesOk }, { "RecoveriesFailed", mRecoveriesFailed },
+@@ -2137,6 +2141,45 @@
+ 	d->release();
+ }
+ 
++// Called outside the HDA lock. Keep engine references and DMA buffers alive.
++void VoodooHDASof::systemSleep()
++{
++    IOLockLock(mLock);
++    if (!mSystemSleeping && !mStopping && mDsp && mDmic.buf) {
++        mSystemSleeping = true;
++        mSleepCount++;
++        if (mIdleTimer) mIdleTimer->cancelTimeout();
++        if (mWatchTimer) mWatchTimer->cancelTimeout();
++        mWatchPending = 0;
++        powerDownDsp();
++        mCapturing = mPcmParams = mTopology = mD0i3 = false;
++        SOFLOG("system sleep: DSP powered=%u users=%u", (unsigned)mDspPowered,(unsigned)mCaptureUsers);
++    }
++    IOLockUnlock(mLock);
++}
++
++// A failed DSP boot must not take the analog outputs down with it.
++void VoodooHDASof::systemWake()
++{
++    IOLockLock(mLock);
++    if (mSystemSleeping && !mStopping) {
++        mSystemSleeping = false;
++        bool ok = recoverDsp(true);
++        if (ok && mCaptureUsers) ok = dmicStart();
++        if (ok) {
++            mWakeCount++;
++            armIdle();
++        } else {
++            mWakeFailed++;
++            mIpcBroken = true;
++            if (mCaptureUsers) scheduleWatch("system wake");
++        }
++        SOFLOG("system wake: DSP %s",ok ? "ready" : "failed");
++        publishHealth();
++    }
++    IOLockUnlock(mLock);
++}
++
+ /* ---- public capture API (VoodooHDASofEngine) ---- */
+ 
+ bool VoodooHDASof::captureReady()
+@@ -2148,7 +2191,7 @@
+ bool VoodooHDASof::captureStart()
+ {
+ 	IOLockLock(mLock);
+-	bool ok = mDsp && (mCaptureUsers > 0 || dmicStart());
++	bool ok = !mSystemSleeping && !mStopping && mDsp && dmicStart();
+ 	if (ok)
+ 		mCaptureUsers++;
+ 	if (mCaptureUsers == 1 || !ok)
+@@ -2194,7 +2237,7 @@
+ 	if (level > SOF_VOL_STEPS)
+ 		level = SOF_VOL_STEPS;
+ 	IOLockLock(mLock);
+-	bool ok = sendCtrl(mProfile->topo->ctrlVolume, kSofVolGain[level], "capture volume");
++	bool ok = mSystemSleeping || sendCtrl(mProfile->topo->ctrlVolume, kSofVolGain[level], "capture volume");
+ 	bool keep = ok || (mIpcBroken && mFwReady);	/* broken: dmicStart applies it after recovery */
+ 	if (keep)
+ 		mVolLevel = level;
+@@ -2206,7 +2249,7 @@
+ bool VoodooHDASof::setCaptureMute(bool mute)
+ {
+ 	IOLockLock(mLock);
+-	bool ok = sendCtrl(mProfile->topo->ctrlSwitch, mute ? 0 : 1, "capture switch");
++	bool ok = mSystemSleeping || sendCtrl(mProfile->topo->ctrlSwitch, mute ? 0 : 1, "capture switch");
+ 	bool keep = ok || (mIpcBroken && mFwReady);
+ 	if (keep)
+ 		mMuted = mute;
+--- a/tranc/VoodooHDASof.h
++++ b/tranc/VoodooHDASof.h
+@@ -317,6 +317,8 @@
+ 
+ 	bool start();
+ 	void stop();
++	void systemSleep();
++	void systemWake();
+ 	void shutdownQuick();	/* restart/shutdown: registers only, no IPC, never blocks on mLock */
+ 	virtual void free() override;
+ 
+@@ -383,6 +385,8 @@
+ 	/* idle power: D0i3 while nobody captures (hda_dsp_set_D0_state) */
+ 	bool mPmEnabled;		/* boot-arg voodoosofpm=0 turns it off */
+ 	bool mD0i3;			/* DSP is in D0i3 */
++	bool mSystemSleeping;
++	UInt32 mSleepCount, mWakeCount, mWakeFailed;
+ 	bool mStopping;			/* no more idle timers */
+ 	UInt32 mD0i3Entries;
+ 	IOWorkLoop *mIdleLoop;		/* own workloop: the timer action takes mLock */
+@@ -414,7 +418,7 @@
+ 	void setLastError(const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+ 	void publishHealth();
+ 	void markIpcBroken(const char *why);
+-	bool recoverDsp();
++	bool recoverDsp(bool waking = false);
+ 	void armIdle();
+ 	static void idleFired(OSObject *owner, IOTimerEventSource *sender);
+ 

@@ -2,14 +2,6 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>#WARNING - 1</key>
-	<string>This is just a sample. Do NOT try loading it.</string>
-	<key>#WARNING - 2</key>
-	<string>Ensure you understand EVERY field before booting.</string>
-	<key>#WARNING - 3</key>
-	<string>In most cases recommended to use Sample.plist</string>
-	<key>#WARNING - 4</key>
-	<string>Use SampleCustom.plist only for special cases.</string>
 	<key>ACPI</key>
 	<dict>
 		<key>Add</key>
@@ -77,6 +69,14 @@
 				<true/>
 				<key>Path</key>
 				<string>SSDT-LIDWAKE.aml</string>
+			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>HP RP08 read-only RTD3 field access</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-RP08RD.aml</string>
 			</dict>
 		</array>
 		<key>Delete</key>
@@ -161,6 +161,238 @@
 				<key>TableSignature</key>
 				<data>
 				AAAAAA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>HP PLT_RTD3 guard conditional RHUB ports</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				EEEPXC8FX1NCX1BDMDBYSENJUkhVQkhTMDFbgR9SM05W
+				AABAVFJEM1MBUzBXUwNQV1JBAQADUFdSUCCgRguTUkQz
+				UwEIU0xPVAFbgQ9YSENNAwCAQAJQT0VOARQLX1MwVwCk
+				UzBXU1uERQZQUlVCAAAAFCdfU1RBAKAek1BPRU4BoBaT
+				XC5fU0JfR0dPVlBXUlBQV1JBpAGkABQYX09OXwBcLl9T
+				Ql9TR09WUFdSUFBXUkEUGl9PRkYAXC5fU0JfU0dPVlBX
+				UlCAUFdSQQAIX1BSMBIGAVBSVUIIX1BSMhIGAVBSVUII
+				X1BSMxIGAVBSVUIQQg9cLwVfU0JfUEMwMFhIQ0lSSFVC
+				SFMwMluBH1IzTlYAAEhWUkQzUwFTMFdTA1BXUkEBAANQ
+				V1JQIKBHC5NSRDNTAQhTTE9UCgJbgQ9YSENNAwCASAJQ
+				T0VOARQLX1MwVwCkUzBXU1uERQZQUlVCAAAAFCdfU1RB
+				AKAek1BPRU4BoBaTXC5fU0JfR0dPVlBXUlBQV1JBpAGk
+				ABQYX09OXwBcLl9TQl9TR09WUFdSUFBXUkEUGl9PRkYA
+				XC5fU0JfU0dPVlBXUlCAUFdSQQAIX1BSMBIGAVBSVUII
+				X1BSMhIGAVBSVUIIX1BSMxIGAVBSVUIQQg9cLwVfU0Jf
+				UEMwMFhIQ0lSSFVCSFMwM1uBH1IzTlYAAEBZUkQzUwFT
+				MFdTA1BXUkEBAANQV1JQIKBHC5NSRDNTAQhTTE9UCgNb
+				gQ9YSENNAwCAUAJQT0VOARQLX1MwVwCkUzBXU1uERQZQ
+				UlVCAAAAFCdfU1RBAKAek1BPRU4BoBaTXC5fU0JfR0dP
+				VlBXUlBQV1JBpAGkABQYX09OXwBcLl9TQl9TR09WUFdS
+				UFBXUkEUGl9PRkYAXC5fU0JfU0dPVlBXUlCAUFdSQQAI
+				X1BSMBIGAVBSVUIIX1BSMhIGAVBSVUIIX1BSMxIGAVBS
+				VUIQQg9cLwVfU0JfUEMwMFhIQ0lSSFVCSFMwNFuBH1Iz
+				TlYAAEhbUkQzUwFTMFdTA1BXUkEBAANQV1JQIKBHC5NS
+				RDNTAQhTTE9UCgRbgQ9YSENNAwCAWAJQT0VOARQLX1Mw
+				VwCkUzBXU1uERQZQUlVCAAAAFCdfU1RBAKAek1BPRU4B
+				oBaTXC5fU0JfR0dPVlBXUlBQV1JBpAGkABQYX09OXwBc
+				Ll9TQl9TR09WUFdSUFBXUkEUGl9PRkYAXC5fU0JfU0dP
+				VlBXUlCAUFdSQQAIX1BSMBIGAVBSVUIIX1BSMhIGAVBS
+				VUIIX1BSMxIGAVBSVUIQQg9cLwVfU0JfUEMwMFhIQ0lS
+				SFVCSFMwNVuBH1IzTlYAAEBeUkQzUwFTMFdTA1BXUkEB
+				AANQV1JQIKBHC5NSRDNTAQhTTE9UCgVbgQ9YSENNAwCA
+				YAJQT0VOARQLX1MwVwCkUzBXU1uERQZQUlVCAAAAFCdf
+				U1RBAKAek1BPRU4BoBaTXC5fU0JfR0dPVlBXUlBQV1JB
+				pAGkABQYX09OXwBcLl9TQl9TR09WUFdSUFBXUkEUGl9P
+				RkYAXC5fU0JfU0dPVlBXUlCAUFdSQQAIX1BSMBIGAVBS
+				VUIIX1BSMhIGAVBSVUIIX1BSMxIGAVBSVUIQQg9cLwVf
+				U0JfUEMwMFhIQ0lSSFVCSFMwNluBH1IzTlYAAEhgUkQz
+				UwFTMFdTA1BXUkEBAANQV1JQIKBHC5NSRDNTAQhTTE9U
+				CgZbgQ9YSENNAwCAaAJQT0VOARQLX1MwVwCkUzBXU1uE
+				RQZQUlVCAAAAFCdfU1RBAKAek1BPRU4BoBaTXC5fU0Jf
+				R0dPVlBXUlBQV1JBpAGkABQYX09OXwBcLl9TQl9TR09W
+				UFdSUFBXUkEUGl9PRkYAXC5fU0JfU0dPVlBXUlCAUFdS
+				QQAIX1BSMBIGAVBSVUIIX1BSMhIGAVBSVUIIX1BSMxIG
+				AVBSVUIQQg9cLwVfU0JfUEMwMFhIQ0lSSFVCSFMwN1uB
+				H1IzTlYAAEBjUkQzUwFTMFdTA1BXUkEBAANQV1JQIKBH
+				C5NSRDNTAQhTTE9UCgdbgQ9YSENNAwCAcAJQT0VOARQL
+				X1MwVwCkUzBXU1uERQZQUlVCAAAAFCdfU1RBAKAek1BP
+				RU4BoBaTXC5fU0JfR0dPVlBXUlBQV1JBpAGkABQYX09O
+				XwBcLl9TQl9TR09WUFdSUFBXUkEUGl9PRkYAXC5fU0Jf
+				U0dPVlBXUlCAUFdSQQAIX1BSMBIGAVBSVUIIX1BSMhIG
+				AVBSVUIIX1BSMxIGAVBSVUIQQg9cLwVfU0JfUEMwMFhI
+				Q0lSSFVCSFMwOFuBH1IzTlYAAEhlUkQzUwFTMFdTA1BX
+				UkEBAANQV1JQIKBHC5NSRDNTAQhTTE9UCghbgQ9YSENN
+				AwCAeAJQT0VOARQLX1MwVwCkUzBXU1uERQZQUlVCAAAA
+				FCdfU1RBAKAek1BPRU4BoBaTXC5fU0JfR0dPVlBXUlBQ
+				V1JBpAGkABQYX09OXwBcLl9TQl9TR09WUFdSUFBXUkEU
+				Gl9PRkYAXC5fU0JfU0dPVlBXUlCAUFdSQQAIX1BSMBIG
+				AVBSVUIIX1BSMhIGAVBSVUIIX1BSMxIGAVBSVUIQQg9c
+				LwVfU0JfUEMwMFhIQ0lSSFVCSFMwOVuBH1IzTlYAAEBo
+				UkQzUwFTMFdTA1BXUkEBAANQV1JQIKBHC5NSRDNTAQhT
+				TE9UCglbgQ9YSENNAwCAgAJQT0VOARQLX1MwVwCkUzBX
+				U1uERQZQUlVCAAAAFCdfU1RBAKAek1BPRU4BoBaTXC5f
+				U0JfR0dPVlBXUlBQV1JBpAGkABQYX09OXwBcLl9TQl9T
+				R09WUFdSUFBXUkEUGl9PRkYAXC5fU0JfU0dPVlBXUlCA
+				UFdSQQAIX1BSMBIGAVBSVUIIX1BSMhIGAVBSVUIIX1BS
+				MxIGAVBSVUIQQg9cLwVfU0JfUEMwMFhIQ0lSSFVCSFMx
+				MFuBH1IzTlYAAEhqUkQzUwFTMFdTA1BXUkEBAANQV1JQ
+				IKBHC5NSRDNTAQhTTE9UCgpbgQ9YSENNAwCAiAJQT0VO
+				ARQLX1MwVwCkUzBXU1uERQZQUlVCAAAAFCdfU1RBAKAe
+				k1BPRU4BoBaTXC5fU0JfR0dPVlBXUlBQV1JBpAGkABQY
+				X09OXwBcLl9TQl9TR09WUFdSUFBXUkEUGl9PRkYAXC5f
+				U0JfU0dPVlBXUlCAUFdSQQAIX1BSMBIGAVBSVUIIX1BS
+				MhIGAVBSVUIIX1BSMxIGAVBSVUI=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				UExUX1JURDM=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEiTXC8EX1NCX1BDMDBYSENJUkhVQqBIDlsSSFMwMQAQ
+				Tg1IUzAxW4EfUjNOVgAAQFRSRDNTAVMwV1MDUFdSQQEA
+				A1BXUlAgoEYLk1JEM1MBCFNMT1QBW4EPWEhDTQMAgEAC
+				UE9FTgEUC19TMFcApFMwV1NbhEUGUFJVQgAAABQnX1NU
+				QQCgHpNQT0VOAaAWk1wuX1NCX0dHT1ZQV1JQUFdSQaQB
+				pAAUGF9PTl8AXC5fU0JfU0dPVlBXUlBQV1JBFBpfT0ZG
+				AFwuX1NCX1NHT1ZQV1JQgFBXUkEACF9QUjASBgFQUlVC
+				CF9QUjISBgFQUlVCCF9QUjMSBgFQUlVCoEkOWxJIUzAy
+				ABBPDUhTMDJbgR9SM05WAABIVlJEM1MBUzBXUwNQV1JB
+				AQADUFdSUCCgRwuTUkQzUwEIU0xPVAoCW4EPWEhDTQMA
+				gEgCUE9FTgEUC19TMFcApFMwV1NbhEUGUFJVQgAAABQn
+				X1NUQQCgHpNQT0VOAaAWk1wuX1NCX0dHT1ZQV1JQUFdS
+				QaQBpAAUGF9PTl8AXC5fU0JfU0dPVlBXUlBQV1JBFBpf
+				T0ZGAFwuX1NCX1NHT1ZQV1JQgFBXUkEACF9QUjASBgFQ
+				UlVCCF9QUjISBgFQUlVCCF9QUjMSBgFQUlVCoEkOWxJI
+				UzAzABBPDUhTMDNbgR9SM05WAABAWVJEM1MBUzBXUwNQ
+				V1JBAQADUFdSUCCgRwuTUkQzUwEIU0xPVAoDW4EPWEhD
+				TQMAgFACUE9FTgEUC19TMFcApFMwV1NbhEUGUFJVQgAA
+				ABQnX1NUQQCgHpNQT0VOAaAWk1wuX1NCX0dHT1ZQV1JQ
+				UFdSQaQBpAAUGF9PTl8AXC5fU0JfU0dPVlBXUlBQV1JB
+				FBpfT0ZGAFwuX1NCX1NHT1ZQV1JQgFBXUkEACF9QUjAS
+				BgFQUlVCCF9QUjISBgFQUlVCCF9QUjMSBgFQUlVCoEkO
+				WxJIUzA0ABBPDUhTMDRbgR9SM05WAABIW1JEM1MBUzBX
+				UwNQV1JBAQADUFdSUCCgRwuTUkQzUwEIU0xPVAoEW4EP
+				WEhDTQMAgFgCUE9FTgEUC19TMFcApFMwV1NbhEUGUFJV
+				QgAAABQnX1NUQQCgHpNQT0VOAaAWk1wuX1NCX0dHT1ZQ
+				V1JQUFdSQaQBpAAUGF9PTl8AXC5fU0JfU0dPVlBXUlBQ
+				V1JBFBpfT0ZGAFwuX1NCX1NHT1ZQV1JQgFBXUkEACF9Q
+				UjASBgFQUlVCCF9QUjISBgFQUlVCCF9QUjMSBgFQUlVC
+				oEkOWxJIUzA1ABBPDUhTMDVbgR9SM05WAABAXlJEM1MB
+				UzBXUwNQV1JBAQADUFdSUCCgRwuTUkQzUwEIU0xPVAoF
+				W4EPWEhDTQMAgGACUE9FTgEUC19TMFcApFMwV1NbhEUG
+				UFJVQgAAABQnX1NUQQCgHpNQT0VOAaAWk1wuX1NCX0dH
+				T1ZQV1JQUFdSQaQBpAAUGF9PTl8AXC5fU0JfU0dPVlBX
+				UlBQV1JBFBpfT0ZGAFwuX1NCX1NHT1ZQV1JQgFBXUkEA
+				CF9QUjASBgFQUlVCCF9QUjISBgFQUlVCCF9QUjMSBgFQ
+				UlVCoEkOWxJIUzA2ABBPDUhTMDZbgR9SM05WAABIYFJE
+				M1MBUzBXUwNQV1JBAQADUFdSUCCgRwuTUkQzUwEIU0xP
+				VAoGW4EPWEhDTQMAgGgCUE9FTgEUC19TMFcApFMwV1Nb
+				hEUGUFJVQgAAABQnX1NUQQCgHpNQT0VOAaAWk1wuX1NC
+				X0dHT1ZQV1JQUFdSQaQBpAAUGF9PTl8AXC5fU0JfU0dP
+				VlBXUlBQV1JBFBpfT0ZGAFwuX1NCX1NHT1ZQV1JQgFBX
+				UkEACF9QUjASBgFQUlVCCF9QUjISBgFQUlVCCF9QUjMS
+				BgFQUlVCoEkOWxJIUzA3ABBPDUhTMDdbgR9SM05WAABA
+				Y1JEM1MBUzBXUwNQV1JBAQADUFdSUCCgRwuTUkQzUwEI
+				U0xPVAoHW4EPWEhDTQMAgHACUE9FTgEUC19TMFcApFMw
+				V1NbhEUGUFJVQgAAABQnX1NUQQCgHpNQT0VOAaAWk1wu
+				X1NCX0dHT1ZQV1JQUFdSQaQBpAAUGF9PTl8AXC5fU0Jf
+				U0dPVlBXUlBQV1JBFBpfT0ZGAFwuX1NCX1NHT1ZQV1JQ
+				gFBXUkEACF9QUjASBgFQUlVCCF9QUjISBgFQUlVCCF9Q
+				UjMSBgFQUlVCoEkOWxJIUzA4ABBPDUhTMDhbgR9SM05W
+				AABIZVJEM1MBUzBXUwNQV1JBAQADUFdSUCCgRwuTUkQz
+				UwEIU0xPVAoIW4EPWEhDTQMAgHgCUE9FTgEUC19TMFcA
+				pFMwV1NbhEUGUFJVQgAAABQnX1NUQQCgHpNQT0VOAaAW
+				k1wuX1NCX0dHT1ZQV1JQUFdSQaQBpAAUGF9PTl8AXC5f
+				U0JfU0dPVlBXUlBQV1JBFBpfT0ZGAFwuX1NCX1NHT1ZQ
+				V1JQgFBXUkEACF9QUjASBgFQUlVCCF9QUjISBgFQUlVC
+				CF9QUjMSBgFQUlVCoEkOWxJIUzA5ABBPDUhTMDlbgR9S
+				M05WAABAaFJEM1MBUzBXUwNQV1JBAQADUFdSUCCgRwuT
+				UkQzUwEIU0xPVAoJW4EPWEhDTQMAgIACUE9FTgEUC19T
+				MFcApFMwV1NbhEUGUFJVQgAAABQnX1NUQQCgHpNQT0VO
+				AaAWk1wuX1NCX0dHT1ZQV1JQUFdSQaQBpAAUGF9PTl8A
+				XC5fU0JfU0dPVlBXUlBQV1JBFBpfT0ZGAFwuX1NCX1NH
+				T1ZQV1JQgFBXUkEACF9QUjASBgFQUlVCCF9QUjISBgFQ
+				UlVCCF9QUjMSBgFQUlVCoEkOWxJIUzEwABBPDUhTMTBb
+				gR9SM05WAABIalJEM1MBUzBXUwNQV1JBAQADUFdSUCCg
+				RwuTUkQzUwEIU0xPVAoKW4EPWEhDTQMAgIgCUE9FTgEU
+				C19TMFcApFMwV1NbhEUGUFJVQgAAABQnX1NUQQCgHpNQ
+				T0VOAaAWk1wuX1NCX0dHT1ZQV1JQUFdSQaQBpAAUGF9P
+				Tl8AXC5fU0JfU0dPVlBXUlBQV1JBFBpfT0ZGAFwuX1NC
+				X1NHT1ZQV1JQgFBXUkEACF9QUjASBgFQUlVCCF9QUjIS
+				BgFQUlVCCF9QUjMSBgFQUlVCo6Ojo6Ojo6Ojo6Ojo6Oj
+				o6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6Oj
+				o6Ojo6Ojo6Ojo6Ojo6Ojo6Ojo6M=
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>20294</integer>
+				<key>TableSignature</key>
+				<data>
+				U1NEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>HP HP_XHC_P guard conditional RHUB ports</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				EDVcLwVfU0JfUEMwMFhIQ0lSSFVCVVNSMRQOX1VQQwCk
+				R1VQQwAK/xQNX1BMRACkR1BMRAAAEDVcLwVfU0JfUEMw
+				MFhIQ0lSSFVCVVNSMhQOX1VQQwCkR1VQQwAK/xQNX1BM
+				RACkR1BMRAAA
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				SFBfWEhDX1A=
+				</data>
+				<key>Replace</key>
+				<data>
+				EEUGXC8EX1NCX1BDMDBYSENJUkhVQqBPBFsSVVNSMQAQ
+				IlVTUjEUDl9VUEMApEdVUEMACv8UDV9QTEQApEdQTEQA
+				ABAiVVNSMhQOX1VQQwCkR1VQQwAK/xQNX1BMRACkR1BM
+				RAAAo6Ojo6Oj
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>2912</integer>
+				<key>TableSignature</key>
+				<data>
+				U1NEVA==
 				</data>
 			</dict>
 		</array>
@@ -273,6 +505,60 @@
 			</dict>
 			<dict>
 				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>RTCMemoryFixup.kext</string>
+				<key>Comment</key>
+				<string>RTC memory protection 1.0.7</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/RTCMemoryFixup</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>HibernationFixup.kext</string>
+				<key>Comment</key>
+				<string>HBFX 1.5.4 test IGPU</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/HibernationFixup</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>Any</string>
+				<key>BundlePath</key>
+				<string>CpuTopologyRebuild.kext</string>
+				<key>Comment</key>
+				<string>Hybrid CPU topology</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/CpuTopologyRebuild</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string></string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
 				<string>Any</string>
 				<key>BundlePath</key>
 				<string>RestrictEvents.kext</string>
@@ -313,11 +599,29 @@
 				<key>BundlePath</key>
 				<string>S0ixStandby.kext</string>
 				<key>Comment</key>
-				<string>S0ixStandby 0.10.0 sleep test</string>
+				<string>HP S0ixStandby 0.10.0 - Deep Idle accounting</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/S0ixStandby</string>
+				<key>MaxKernel</key>
+				<string>25.99.99</string>
+				<key>MinKernel</key>
+				<string>25.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>HPHS06Wake.kext</string>
+				<key>Comment</key>
+				<string>Intel Bluetooth HS06 remote wake override</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string></string>
 				<key>MaxKernel</key>
 				<string>25.99.99</string>
 				<key>MinKernel</key>
@@ -511,7 +815,7 @@
 				<key>BundlePath</key>
 				<string>WhateverXe.kext</string>
 				<key>Comment</key>
-				<string>org.b00t0x.WhateverXe</string>
+				<string>HP WhateverXe 0.8.3 - S4, video IRQ and queue wait</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -520,24 +824,6 @@
 				<string></string>
 				<key>MinKernel</key>
 				<string></string>
-				<key>PlistPath</key>
-				<string>Contents/Info.plist</string>
-			</dict>
-			<dict>
-				<key>Arch</key>
-				<string>x86_64</string>
-				<key>BundlePath</key>
-				<string>CpuTopologyRebuild.kext</string>
-				<key>Comment</key>
-				<string>CpuTopologyRebuild 2.0.2 for Alder Lake-P</string>
-				<key>Enabled</key>
-				<true/>
-				<key>ExecutablePath</key>
-				<string>Contents/MacOS/CpuTopologyRebuild</string>
-				<key>MaxKernel</key>
-				<string></string>
-				<key>MinKernel</key>
-				<string>25.0.0</string>
 				<key>PlistPath</key>
 				<string>Contents/Info.plist</string>
 			</dict>
@@ -833,9 +1119,9 @@
 			<key>ConsoleAttributes</key>
 			<integer>0</integer>
 			<key>HibernateMode</key>
-			<string>None</string>
+			<string>NVRAM</string>
 			<key>HibernateSkipsPicker</key>
-			<false/>
+			<true/>
 			<key>HideAuxiliary</key>
 			<false/>
 			<key>InstanceIdentifier</key>
@@ -859,7 +1145,7 @@
 			<key>TakeoffDelay</key>
 			<integer>0</integer>
 			<key>Timeout</key>
-			<integer>0</integer>
+			<integer>20</integer>
 		</dict>
 		<key>Debug</key>
 		<dict>
@@ -938,7 +1224,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>keepsyms=1 debug=0x100 -allow3d -disablegfxfirmware -vi2c-force-polling -wex-edp-keep -wex-edp-dsc -btleadv -s0ixdbg -wex-s0-csb-resync -s0ixnogpureset -wex-edp-wake-training -voodoosof -voodoosofcandidate voodoosofnr=0</string>
+				<string>keepsyms=1 debug=0x100 -allow3d -disablegfxfirmware -vi2c-force-polling -wex-edp-keep -wex-edp-dsc -btleadv -s0ixdbg -wex-s0-csb-resync -s0ixnogpureset -wex-edp-wake-training -voodoosof -voodoosofcandidate voodoosofnr=0 -s0ixwifipm -s0ixlanpm -s0ixl12 -s0ixclkpm rtcfx_exclude=80-AB -s0ixecfilter hbfx-patch-pci=IGPU -wex-resume-park -wex-s4-dsc -wex-s4-shared</string>
 				<key>csr-active-config</key>
 				<data>
 				AwgAAA==
@@ -950,6 +1236,11 @@
 			</dict>
 			<key>4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102</key>
 			<dict>
+				<key>rtc-blacklist</key>
+				<data>
+				gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+g
+				oaKjpKWmp6ipqqs=
+				</data>
 				<key>revpatch</key>
 				<string>cpuname</string>
 				<key>revcpu</key>
@@ -1251,7 +1542,7 @@
 			<key>AppleKeyMap</key>
 			<false/>
 			<key>AppleRtcRam</key>
-			<false/>
+			<true/>
 			<key>AppleSecureBoot</key>
 			<false/>
 			<key>AppleSmcIo</key>
@@ -1309,7 +1600,20 @@
 			<false/>
 		</dict>
 		<key>ReservedMemory</key>
-		<array/>
+		<array>
+			<dict>
+				<key>Address</key>
+				<integer>569344</integer>
+				<key>Comment</key>
+				<string>HP S4 test - reserve one page at 0x8B000</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Size</key>
+				<integer>4096</integer>
+				<key>Type</key>
+				<string>RuntimeCode</string>
+			</dict>
+		</array>
 		<key>Unload</key>
 		<array/>
 	</dict>

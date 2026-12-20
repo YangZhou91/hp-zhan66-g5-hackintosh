@@ -1,0 +1,3 @@
+# Preserve unified diff context and binary EFI payloads on checkout.
+Patches/*.patch -text -whitespace
+EFI/** -text

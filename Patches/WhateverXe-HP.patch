@@ -1,0 +1,3329 @@
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,10 +4,19 @@
+ 
+ ### Added
+ 
++- Optional shared display recovery for macOS Tahoe S4 when firmware relights the internal panel with GGTT scanout disabled.
++
++- Experimental macOS Tahoe eDP handoff to uncompressed HBR on a qualified S4 full modeset.
++
++- Local port of [jkbuha’s optional firmware eDP hibernation recovery](https://github.com/b00t0x/WhateverXe/issues/125) for the existing Intel Display 13 path on macOS Tahoe.
++
+ - Add experimental VESA AUX brightness control for internal eDP on Alder Lake and Raptor Lake. Hardware validation on internal panels is pending.
+ 
+ ### Fixed
+ 
++- Backport the shared video interrupt handler and deferred retry lifecycle from [WhateverXe 0.8.6](https://github.com/b00t0x/WhateverXe/tree/0.8.6).
++- Backport the scheduler wait for progress on a full work queue from [WhateverXe 0.8.7](https://github.com/b00t0x/WhateverXe/tree/0.8.7), based on [issue #139](https://github.com/b00t0x/WhateverXe/issues/139).
++
+ - Improve experimental internal eDP support on Alder Lake and Raptor Lake at startup and after display sleep.
+ - Fix a GPU recovery failure that could stall a normal restart after a graphics hang.
+ 
+--- a/README.md
++++ b/README.md
+@@ -64,6 +64,12 @@
+ WhateverXe is a Lilu plugin, derived from WhateverGreen, that adapts Apple graphics drivers for selected Intel Xe-LP integrated GPUs.
+ Use the latest releases of [WhateverXe](https://github.com/b00t0x/WhateverXe/releases) and [WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases) together. See [CHANGELOG](CHANGELOG.md) for release notes.
+ 
++Experimental Intel eDP hibernation recovery: `-wex-resume-park` stops a single compatible firmware-driven pipe A before shared display restoration. Based on [jkbuha’s contribution](https://github.com/b00t0x/WhateverXe/issues/125).
++
++Experimental S4 only. With resume park and eDP DSC retention, `-wex-s4-dsc` coordinates source and sink decompression shutdown for a qualified two-lane 1080p HBR modeset.
++
++With the S4 DSC and resume park options, `-wex-s4-shared` checks for loss of GGTT scanout state on image resume even when firmware kept the display well powered. Experimental on qualified internal eDP.
++
+ ## Compatibility
+ 
+ | macOS | Required version |
+--- a/README_ja.md
++++ b/README_ja.md
+@@ -5,6 +5,12 @@
+ WhateverXeは、WhateverGreenを基に開発した、一部のIntel Xe-LP内蔵GPU向けにAppleのグラフィックスドライバーを適応させるLiluプラグインです。
+ [WhateverXe](https://github.com/b00t0x/WhateverXe/releases)と[WhateverXe Graphics](https://github.com/b00t0x/WhateverXe-Graphics/releases)は両方とも最新版を使用してください。変更点は[CHANGELOG](CHANGELOG.md)を参照してください。
+ 
++実験的な Intel eDP 休止復帰オプション `-wex-resume-park` は、共有表示リソースの復元前に対応するファームウェアのパイプ A のみを停止します。[jkbuha の実装](https://github.com/b00t0x/WhateverXe/issues/125) を使用しています。
++
++実験的な S4 復帰専用オプション `-wex-s4-dsc` は resume park と eDP DSC 保持の併用時に、対応する 2 レーン 1080p HBR の再設定で送信側の圧縮と受信側の展開を停止します。
++
++実験的オプション `-wex-s4-shared` は S4 DSC と resume park の併用時に、ファームウェアが表示電源を保持していても、休止イメージ復帰時の内蔵 eDP の GGTT 状態消失を検出します。
++
+ ## 対応範囲
+ 
+ | macOS | 必要バージョン |
+--- /dev/null
++++ b/WhateverXe/kern_display13_edp_link.hpp
+@@ -0,0 +1,112 @@
++// Link training adapted from brandonedley, Inward-dev/WhateverXe@8a5277b.
++#ifndef kern_display13_edp_link_hpp
++#define kern_display13_edp_link_hpp
++#include <stdint.h>
++
++namespace Display13EDPLink {
++constexpr uint32_t ReceiverCaps=0x000, ExtendedCaps=0x2200;
++constexpr uint32_t MaxLaneCount=0x002, MaxDownspread=0x003, ConfigCap=0x00D, AuxReadInterval=0x00E;
++constexpr uint32_t LinkBWSet=0x100, TrainingPatternSet=0x102, TrainingLaneSet=0x103, ChannelCoding=0x108, SetPower=0x600;
++constexpr uint8_t TPS3=0x40, TPS4=0x80, ASSR=0x01, ExtendedCapsPresent=0x80;
++constexpr uint8_t PowerD0=0x01, Coding8b10b=0x01, PatternMask=0x0F, PatternTPS1=0x01;
++constexpr uint32_t MaxLanes=4;
++
++struct State {
++    bool tps3 {};               // The panel advertised TPS3 in either copy of the caps.
++    bool tps4 {};               // The panel advertised TPS4 in either copy of the caps.
++    uint32_t assrHidden {};     // Reads ASSR was removed from.
++    uint32_t intervalMasked {}; // Reads the interval's bit 7 was removed from.
++    uint32_t tps4Hidden {};     // Reads TPS4 was removed from.
++};
++
++// A completed DPCD read of the panel, before the donor sees it.
++inline void view(State &s,uint32_t address,uint8_t *data,uint32_t length) {
++    if(!data || !length)return;
++    const auto at=[&](uint32_t reg)->uint8_t * {return reg>=address && reg-address<length ? data+(reg-address) : nullptr;};
++    const uint32_t bases[]={ReceiverCaps,ExtendedCaps};
++    for(const auto base:bases) {
++        if(auto b=at(base+MaxLaneCount))if(*b&TPS3)s.tps3=true;
++        if(auto b=at(base+MaxDownspread))if(*b&TPS4)s.tps4=true;
++    }
++    bool assr=false,tps4=false;
++    for(const auto base:bases) {
++        auto b=at(base+ConfigCap);
++        if(b && s.tps4 && (*b&ASSR)) {*b&=~ASSR;assr=true;}
++        auto d=at(base+MaxDownspread);
++        if(d && s.tps3 && (*d&TPS4)) {*d&=~TPS4;tps4=true;}
++    }
++    if(assr)++s.assrHidden;
++    if(tps4)++s.tps4Hidden;
++    if(address==ConfigCap || address==AuxReadInterval) {
++        auto b=at(AuxReadInterval);
++        if(b && (*b&ExtendedCapsPresent)) {*b&=~ExtendedCapsPresent;++s.intervalMasked;}
++    }
++}
++
++// A donor write to the panel about to be sent: true when it sets LINK_BW_SET,
++// so the link configuration starts and the writes Linux makes before it are due.
++inline bool startsLinkConfig(uint32_t address,const uint8_t *data,uint32_t length) {
++    return data && length && LinkBWSet>=address && LinkBWSet-address<length;
++}
++
++// The training pattern order.
++struct Order {
++    bool held {};
++    uint8_t pattern {};         // The held TRAINING_PATTERN_SET.
++    uint32_t holds {};          // TRAINING_PATTERN_SET writes held.
++    uint32_t joined {};         // Sent with TRAINING_LANEx_SET.
++    uint32_t delivered {};      // Sent alone before another access.
++    uint32_t replaced {};       // Superseded by another TRAINING_PATTERN_SET write.
++};
++enum class Step {
++    Pass,                       // Send the donor's access as it is.
++    Hold,                       // Keep the donor's TRAINING_PATTERN_SET; report it written.
++    Join,                       // Write TRAINING_PATTERN_SET followed by the donor's TRAINING_LANEx_SET.
++    Deliver,                    // Write the held TRAINING_PATTERN_SET alone, then the donor's access.
++};
++// A donor write to the panel about to be sent.
++inline Step write(Order &o,uint32_t address,const uint8_t *data,uint32_t length) {
++    if(address==TrainingPatternSet && length==1 && data && (data[0]&PatternMask)) {
++        if(o.held)++o.replaced;
++        o.held=true;o.pattern=data[0];++o.holds;
++        return Step::Hold;
++    }
++    if(!o.held)return Step::Pass;
++    o.held=false;
++    if(address==TrainingLaneSet && data && length && length<=MaxLanes) {++o.joined;return Step::Join;}
++    if(address<=TrainingPatternSet && TrainingPatternSet-address<length) {++o.replaced;return Step::Pass;}
++    ++o.delivered;return Step::Deliver;
++}
++// A donor read of the panel about to be sent.
++inline Step read(Order &o) {
++    if(!o.held)return Step::Pass;
++    o.held=false;++o.delivered;return Step::Deliver;
++}
++// The write Join sends: the held TRAINING_PATTERN_SET, then the lanes.
++// Returns its length.
++inline uint32_t join(uint8_t pattern,const uint8_t *lanes,uint32_t length,uint8_t (&out)[1+MaxLanes]) {
++    if(!lanes || !length || length>MaxLanes)return 0;
++    out[0]=pattern;
++    for(uint32_t i=0;i<length;++i)out[1+i]=lanes[i];
++    return 1+length;
++}
++// Clock recovery (TPS1) starts once the DDI buffer is active.
++inline bool clockRecovery(uint8_t pattern) {return (pattern&PatternMask)==PatternTPS1;}
++
++// DDI_BUF_CTL: enabled, and idle until the buffer is active.
++constexpr uint32_t BufferEnable=1U<<31, BufferIdle=1U<<7, BufferWaitUs=10000, BufferPollUs=10;
++constexpr uint32_t bufferControl(uint32_t ddi) {return 0x64000+0x100*ddi;}
++// intel_wait_ddi_buf_active: poll an enabled buffer until it leaves idle, at
++// most 10 ms. Returns the microseconds waited, BufferWaitUs on a timeout and
++// 0 for a buffer that is not enabled or already active.
++template<class Read,class Delay> uint32_t waitBufferActive(Read read,Delay delay,uint32_t ddi) {
++    uint32_t waited=0;
++    for(;;) {
++        const auto v=read(bufferControl(ddi));
++        if(v==UINT32_MAX || !(v&BufferEnable) || !(v&BufferIdle) || waited>=BufferWaitUs)return waited;
++        delay(BufferPollUs);waited+=BufferPollUs;
++    }
++}
++
++}
++#endif
+--- /dev/null
++++ b/WhateverXe/kern_display13_resume_park.hpp
+@@ -0,0 +1,171 @@
++// Ported from jkbuha/WhateverXe-contrib, contrib/xps-mobile-xelp (WhateverXe #125).
++// Hibernation (S4) resume: boot firmware and boot.efi relight the internal eDP
++// panel on pipe A to show the resume preview. After a real power loss (S3) every
++// display consumer is stopped, and shared resume (clock, MBUS, DBUF) requires
++// that. Park exactly that one firmware scanout, in the Linux disable order used
++// by the boot GOP retirement (intel_disable_transcoder / ddi post-disable):
++// planes, pipe, scalers, transcoder function, DDI buffer, transcoder clock, DDB.
++// Panel power, backlight, PLL and power wells stay with the native enable path.
++// Anything other than one enabled eDP SST scanout on pipe A, without PSR, is
++// refused without writes. A write outside the caller's allowlist aborts the
++// park (Denied). There is no rollback: a park that stops midway (Timeout,
++// PeerChanged, Denied) leaves pipe A partly disabled, which is no worse than
++// the blank panel shared resume leaves without the park; the published record
++// names the stage and register.
++#ifndef KERN_DISPLAY13_RESUME_PARK_HPP
++#define KERN_DISPLAY13_RESUME_PARK_HPP
++#include <stdint.h>
++#include "kern_xelp_gop_stop.hpp"
++#include "kern_display13_transcoder.hpp"
++namespace Display13ResumePark {
++enum class Status : uint32_t {Complete,Topology,Readback,Timeout,PeerChanged,Denied};
++struct Result {
++    Status status {Status::Topology};
++    uint32_t stage {},writes {},port {UINT32_MAX},lastReg {},expected {},observed {};
++    uint32_t conf {},trans {},buffer {},clock {},transport {},planes {};
++    uint32_t ctl2 {},cmtg {};bool cmtgSecondary {};uint32_t chicken {};
++};
++constexpr uint32_t GGTTMode=1U<<30; // CHICKEN_MISC_2 (0x42084): planes use GGTT, not DPT
++// Firmware (normal boot and the hibernation cold boot alike) runs eDP A as a
++// CMTG secondary: TRANS_DDI_FUNC_CTL2 bit3 with CMTG_A_CTL ENABLE|STATE. The
++// boot handoff preserves it and the native enable path never rewrites CTL2,
++// so clearing CTL2 here leaves CMTG running against a non-secondary
++// transcoder. Keep CTL2 for exactly that configuration.
++constexpr uint32_t CMTGSecondaryCTL2=8,CMTGRunning=(1U<<31)|(1U<<23);
++constexpr uint32_t Enable=0x80000000U;
++constexpr uint32_t PSRControl=0x60800,PSR2Control=0x60900;
++inline uint32_t planeCtl(unsigned n){return 0x70180+0x100*n;}
++inline uint32_t planeSurf(unsigned n){return 0x7019C+0x100*n;}
++// Read-only qualification. panelPorts is the board's eDP DDI mask.
++// sleep: a system-sleep stop of the boot panel kept by -wex-edp-keep. A
++// display-sleep blank may already have cleared the primary plane, and the
++// cursor may be on; both are accepted and stage 1 turns the cursor off.
++template<class IO> bool qualify(IO &io,const Display13Transcoder::Bindings &t,uint32_t panelPorts,Result &r,bool sleep=false,bool s4Guarded=false) {
++    r.status=Status::Topology;
++    if(!t.valid() || t.dsi(0) || t.dsi0Pipe!=UINT32_MAX)return false;
++    for(unsigned p=1;p<3;++p) {
++        const auto conf=io.read(0x70008+0x1000*p),trans=io.read(0x60400+0x1000*p);
++        if(conf==UINT32_MAX || trans==UINT32_MAX || (conf&0xC0000000U) || (trans&Enable))return false;
++    }
++    r.conf=io.read(0x70008);r.trans=io.read(0x60400);
++    if(r.conf==UINT32_MAX || r.trans==UINT32_MAX || (r.conf&0xC0000000U)!=0xC0000000U || !(r.trans&Enable))return false;
++    const auto selector=(r.trans>>27)&15,mode=(r.trans>>24)&7;
++    if(selector<1 || selector>3 || mode!=2 || ((r.trans>>20)&7))return false;
++    r.port=selector-1;
++    if(!(panelPorts&(1U<<r.port)))return false;
++    r.buffer=io.read(0x64000+0x100*r.port);r.clock=io.read(0x46140);r.transport=io.read(0x60540);
++    r.ctl2=io.read(0x60404);r.cmtg=io.read(0x6FA88);
++    if(r.ctl2==UINT32_MAX || r.cmtg==UINT32_MAX)return false;
++    r.cmtgSecondary=r.port==0 && r.ctl2==CMTGSecondaryCTL2 && r.cmtg==CMTGRunning;
++    if(r.ctl2 && !r.cmtgSecondary)return false; // unknown CTL2 use: refuse
++    if(r.buffer==UINT32_MAX || !(r.buffer&Enable) || r.clock==UINT32_MAX || (r.clock>>28)!=r.port+1 ||
++       r.transport==UINT32_MAX)return false;
++    // Linux disables PSR before the pipe (intel_psr_disable). The park has no
++    // PSR exit sequence, so an enabled PSR or PSR2 on transcoder A is refused
++    // (intel_psr_regs.h: _SRD_CTL_A 0x60800, _PSR2_CTL_A 0x60900, enable bit 31).
++    static constexpr uint32_t psr[] {PSRControl,PSR2Control};
++    for(auto reg:psr) {
++        const auto v=io.read(reg);
++        if(v==UINT32_MAX || (v&Enable))return false;
++    }
++    const auto cursor=io.read(0x70080);
++    if(cursor==UINT32_MAX || ((cursor&63) && !sleep))return false;
++    for(unsigned n=0;n<5;++n) {
++        const auto ctl=io.read(planeCtl(n));
++        if(ctl==UINT32_MAX)return false;
++        if(ctl&Enable)r.planes|=1U<<n;
++    }
++    if(r.planes&~1U)return false;
++    // Revalidate the retained-power S4 panel even on a retry. The surface-zero
++    // guard can blank the firmware primary before the first restore attempt.
++    // Accept only that blank state with firmware DDB, never a live cursor.
++    if(s4Guarded && (sleep || !r.cmtgSecondary || r.trans!=0x8a000102 ||
++        io.read(0x78000)!=0 || io.read(0x78004)!=0x80000000U))return false;
++    if(!r.planes && !sleep && (!s4Guarded || io.read(planeCtl(0))!=0x14001008 ||
++        io.read(planeSurf(0))!=0 || io.read(0x7027c)!=0x07ff0000))return false;
++    for(unsigned d=0;d<3;++d) {
++        // Display13FBIRQ::DSBControl(0,d) = DSBInterrupt(0,d)-0x20.
++        const auto ctl=io.read(0x70B08+0x100*d);
++        if(ctl==UINT32_MAX || (ctl&(Enable|1)))return false;
++    }
++    return true;
++}
++template<class IO> Result park(IO &io,const Display13Transcoder::Bindings &t,uint32_t panelPorts,bool sleep=false,bool s4Guarded=false) {
++    Result r;
++    if(!qualify(io,t,panelPorts,r,sleep,s4Guarded))return r;
++    const auto power=io.read(0x45404);
++    // Nothing else may change shared power while this transaction runs.
++    auto stable=[&]{return io.read(0x45404)==power;};
++    // io.write returns false for a register outside its allowlist: stop there
++    // instead of counting a write that never reached the hardware.
++    auto write=[&](uint32_t reg,uint32_t value) {
++        if(!io.write(reg,value)) {r.status=Status::Denied;r.lastReg=reg;return false;}
++        ++r.writes;io.read(reg);return true;
++    };
++    auto wait=[&](uint32_t reg,uint32_t mask,uint32_t expected) {
++        r.lastReg=reg;r.expected=expected;
++        return XELPGOP::poll(io,stable,[&](uint32_t v){return (v&mask)==expected;},reg,r.observed,r.status,Status::PeerChanged);
++    };
++    if(power==UINT32_MAX){r.status=Status::Readback;return r;}
++    // 1. Primary plane off, latched by a surface write; drain two real frames.
++    r.stage=1;
++    const auto frames=io.read(0x70040),ctl=io.read(planeCtl(0)),surface=io.read(planeSurf(0));
++    if(sleep) {
++        // Cursor off (CUR_CTL mode 0), latched by the CUR_BASE write.
++        const auto cursor=io.read(0x70080);
++        if(cursor==UINT32_MAX){r.status=Status::Readback;return r;}
++        if((cursor&63) && (!write(0x70080,cursor&~63U) || !write(0x70084,io.read(0x70084))))return r;
++    }
++    if(!write(planeCtl(0),ctl&~Enable) || !write(planeSurf(0),surface))return r;
++    uint32_t after=0;
++    if(!XELPGOP::poll(io,stable,[&](uint32_t v){return uint32_t(v-frames)>=2 && uint32_t(v-frames)<0x10000000U;},
++        0x70040,after,r.status,Status::PeerChanged,false))return r;
++    if(!wait(planeCtl(0),Enable,0))return r;
++    // 2. Pipe/transcoder A off; wait for the state bit.
++    r.stage=2;if(!write(0x70008,r.conf&~Enable))return r;
++    if(!wait(0x70008,0xC0000000U,0))return r;
++    // 3. Detach enabled pipe A scalers (firmware may scale the GOP mode).
++    r.stage=3;
++    for(unsigned scaler=0;scaler<2;++scaler) {
++        const auto base=0x68170+0x100*scaler;const auto sctl=io.read(base+0x10);
++        if(sctl==UINT32_MAX){r.status=Status::Readback;return r;}
++        if(sctl&Enable) {
++            if(!write(base+0x10,0) || !write(base,0) || !write(base+4,0))return r;
++            if(!wait(base+0x10,UINT32_MAX,0) || !wait(base,UINT32_MAX,0) || !wait(base+4,UINT32_MAX,0))return r;
++        }
++    }
++    // 4. Transcoder function off (DDI select, mode cleared).
++    r.stage=4;
++    if((!r.cmtgSecondary && !write(0x60404,0)) || !write(0x60400,r.trans&~(Enable|(15U<<27)|(7U<<24))))return r;
++    if(!wait(0x60400,Enable,0))return r;
++    // 5. DP transport and DDI buffer off, buffer idle.
++    r.stage=5;
++    if(!XELPGOP::stopBuffer(write,wait,0,0x64000+0x100*r.port,r.buffer,r.transport,true))return r;
++    // 6. Transcoder clock select off.
++    r.stage=6;if(!write(0x46140,r.clock&0x0FFFFFFFU))return r;
++    if(!wait(0x46140,UINT32_MAX,r.clock&0x0FFFFFFFU))return r;
++    // 7. Release pipe A DDB allocations (shared DBUF resume rebuilds them).
++    r.stage=7;if(!write(0x7027C,0) || !write(0x7037C,0) || !write(0x7017C,0))return r;
++    if(!wait(0x7027C,UINT32_MAX,0) || !wait(0x7037C,UINT32_MAX,0) || !wait(0x7017C,UINT32_MAX,0))return r;
++    // 8. Witness only: CHICKEN_MISC_2 as left by firmware. The GGTT scanout
++    // mode bit is set by the shared resume path once every consumer is
++    // stopped (restoreGGTTMode), whether or not this park ran.
++    r.stage=8;r.chicken=io.read(0x42084);
++    if(r.chicken==UINT32_MAX){r.status=Status::Readback;return r;}
++    r.stage=9;r.status=Status::Complete;return r;
++}
++// Display 13 DPT: tiled planes fetch through a Display Page Table unless
++// CHICKEN_MISC_2 (0x42084) bit30 selects the GGTT (Linux intel_dpt_configure,
++// Wa_22012358565, set for every inherited or modeset pipe). The boot handoff
++// sets it while the firmware plane is off; a hibernation cold boot leaves it
++// clear, so tiled scanout reads a nonexistent DPT (black) while linear planes
++// still display. Call only with every display consumer stopped, before any
++// plane is enabled. Sets the bit at most once; other chicken bits survive.
++template<class Read,class Write> bool restoreGGTTMode(Read read,Write write,uint32_t &before,uint32_t &after) {
++    before=after=read(0x42084);
++    if(before==UINT32_MAX)return false;
++    if(!(before&GGTTMode)) {write(0x42084,before|GGTTMode);after=read(0x42084);}
++    return after!=UINT32_MAX && (after&GGTTMode);
++}
++}
++#endif
+--- /dev/null
++++ b/WhateverXe/kern_display13_s4_dsc.hpp
+@@ -0,0 +1,64 @@
++// Optional one-shot transition from a parked single VDSC stream to native
++// RGB SST. Only for the qualified two-lane HBR mode. No live mode changes.
++#ifndef KERN_DISPLAY13_S4_DSC_HPP
++#define KERN_DISPLAY13_S4_DSC_HPP
++#include "kern_display13_edp_keep.hpp"
++namespace Display13S4DSC {
++constexpr uint32_t Left=0x80000000U, Unknown=0xFFFFFFFFU;
++enum Result : uint32_t {Skipped=1,Unsafe,ReadFailed,Unsupported,SinkFailed,SourceFailed,RollbackFailed,AlreadyOff,Applied};
++struct Record {
++ uint32_t version=1,epoch=0,status=Skipped,source=Unknown,sink=Unknown,
++          sourceAfter=Unknown,sinkAfter=Unknown,rollback=0,dm=0,dn=0,lm=0,ln=0,reason=0;
++};
++inline bool plan(const void *params,Record &r) {
++ namespace K=Display13EDPKeep;
++ if(!params)return false;
++ const auto w=K::wanted(params);
++ r.lm=K::field(params,0x38);r.ln=K::field(params,0x3c);
++ r.dm=K::field(params,0x40);r.dn=K::field(params,0x44);
++ // Fixed donor CRTCParams. Pixel clock 141 MHz, SST 2 x HBR, 24 bits.
++ // Test all four fields, not the requested lane count alone.
++ constexpr uint32_t t[]={0x0837077f,0x0837077f,0x079f078f,0x045b0437,0x045b0437,0x0448043a};
++ for(unsigned i=0;i<6;i++)if(w.timing[i]!=t[i])return false;
++ return w.func==0x8a000102 && w.source==0x077f0437 && r.ln==0x80000 && r.dn==0x800000 &&
++        r.lm==uint64_t(141)*0x80000/270 && r.dm==(0x7e000000U|uint32_t(uint64_t(141)*24*0x800000/(270*16)));
++}
++// Source callback is a checked compare-and-clear of a single bit on the
++// stopped pipe. AUX may sleep/reenter, so never hold the owner lock across it.
++// See DRM DP_DSC_ENABLE / DP_DECOMPRESSION_EN and i915 intel_dsc_disable.
++template<class Source,class Aux>
++Result transition(Record &r,Source source,Aux aux) {
++ if(!source(false,Unknown,r.source))return Unsafe;
++ if(r.source!=Left && r.source!=0)return Unsupported;
++ uint8_t before=0;
++ if(!aux(false,before))return ReadFailed;
++ r.sink=before;
++ // Never handle pass-through, reserved bits, or an all-ones AUX reply.
++ if(before&0xfe)return Unsupported;
++ auto revert=[&](Result why) {
++  uint8_t value=0;
++  r.rollback=1;
++  if(aux(false,value)) {
++   if(value==before){r.sinkAfter=value;r.rollback=2;return why;}
++   if(value&0xfe)return RollbackFailed;
++  }
++  // Only restore the bit we attempted to clear, on the same quiescent
++  // path, while the source still matches its pre-transaction value.
++  uint32_t now=Unknown;
++  if(!source(false,r.source,now) || !aux(false,value) || (value&0xfe))return RollbackFailed;
++  if(value!=before) {
++   value=before;
++   if(!aux(true,value) || !aux(false,value) || value!=before)return RollbackFailed;
++  }
++  r.sinkAfter=value;r.rollback=2;return why;
++ };
++ uint8_t val=0;
++ if(before && !aux(true,val))return revert(SinkFailed);
++ if(!aux(false,val) || val!=0)return before?revert(SinkFailed):SinkFailed;
++ r.sinkAfter=val;
++ if(!source(true,r.source,r.sourceAfter))
++  return before?revert(SourceFailed):SourceFailed;
++ return r.source || before ? Applied : AlreadyOff;
++}
++}
++#endif
+--- a/WhateverXe/kern_tgl_csb.hpp
++++ b/WhateverXe/kern_tgl_csb.hpp
+@@ -9,6 +9,62 @@
+ constexpr uint32_t Capacity = 12;
+ constexpr uint32_t ResetIndex = Capacity - 1;
+ constexpr uint64_t Sentinel = UINT64_MAX;
++
++// S0 Deep Idle wake planner (opt-in via -wex-s0-csb-resync).
++// Preserve the hardware CSB only when GFX_MODE bit 3 is intact and the idle
++// hardware write pointer, HWS tail, software head and active bank match the
++// pre-sleep snapshot; otherwise re-arm GFX_MODE bit 3 (if lost) and reinitialize.
++enum class WakeAction : uint8_t { Initialize, Preserve, RearmAndInitialize };
++struct WakeBaseline {
++	uint32_t pointer {}, tail {}, head {}, active {};
++	bool valid {};
++};
++struct WakePlan {
++	WakeAction action {WakeAction::Initialize};
++	bool restoreMode {};
++};
++constexpr bool hasCSB12Mode(uint32_t mode) {
++	return mode != UINT32_MAX && (mode & 8U) != 0;
++}
++constexpr WakePlan planMode(uint32_t mode, uint32_t modeAtInit) {
++	if (mode == UINT32_MAX || hasCSB12Mode(mode))
++		return {WakeAction::Initialize, false};
++	return {WakeAction::RearmAndInitialize,
++	        modeAtInit == UINT32_MAX || hasCSB12Mode(modeAtInit)};
++}
++inline WakePlan planWake(const WakeBaseline &prior, uint32_t pointer,
++                         uint32_t tail, uint32_t mode,
++                         uint32_t softwareHead, uint32_t active,
++                         uint32_t modeAtInit) {
++	const auto modePlan = planMode(mode, modeAtInit);
++	if (modePlan.action == WakeAction::RearmAndInitialize || mode == UINT32_MAX)
++		return modePlan;
++	if (pointer == UINT32_MAX)
++		return {WakeAction::Initialize, false};
++	const uint32_t write = pointer & 0xFU;
++	if (!prior.valid || write >= Capacity || tail >= Capacity ||
++	    softwareHead >= Capacity || pointer != prior.pointer ||
++	    write != prior.tail || write != tail ||
++	    write != softwareHead || softwareHead != prior.head ||
++	    active != prior.active)
++		return {WakeAction::Initialize, false};
++	return {WakeAction::Preserve, false};
++}
++template<class IO>
++uint32_t readTail(IO &io) {
++	if (!io.mmioTail)
++		return io.readHWSPLastWrite();
++	io.acquire();
++	return io.readMMIOPointer() & 0xFU;
++}
++template<class IO>
++bool ensureCSB12Mode(const WakePlan &plan, IO &io, uint32_t &modeAfter) {
++	if (plan.restoreMode) {
++		io.writeMode(0x00080008U);
++		modeAfter = io.readMode();
++	}
++	return hasCSB12Mode(modeAfter);
++}
+ 
+ // Mask only the Gen11+ read/write fields defined in intel_lrc_reg.h.
+ // r92's broad 0xffff mask also cleared bits15:12 (observed 7 -> 0),
+@@ -112,6 +168,26 @@
+ 	return {flags, identity};
+ }
+ 
++// Opt-in same-context ElementComplete handling (-wex-s0-csb-resync, #171 c4):
++// donor scheduler can submit the same hardware context in both ELSP ports;
++// element 0 completing into element 1 of the same context has away==to with
++// newQueue=0 and detail=0. Keep default classify()/legacyEntry() unchanged.
++inline Event classifyS0(uint64_t raw) {
++	auto event = classify(raw);
++	if (event.kind == Kind::Invalid && raw != Sentinel &&
++	    !event.newQueue && !event.away.idle() && event.away == event.to && !event.detail)
++		event.kind = Kind::ElementComplete;
++	return event;
++}
++inline LegacyEntry legacyEntryS0(const Event &event) {
++	auto entry = legacyEntry(event);
++	if (!event.away.idle() && event.away == event.to && !event.newQueue) {
++		entry.flags |= 4U;
++		entry.flags &= ~0x8000U;
++	}
++	return entry;
++}
++
+ enum class Handler : uint8_t {
+ 	Invalid, IdleToActive, NewQueue, ElementSwitch, ActiveToIdle,
+ 	IdlePreempt, IncompleteToIdle, IncompleteElementSwitch
+--- /dev/null
++++ b/WhateverXe/kern_tgl_push_wait.hpp
+@@ -0,0 +1,90 @@
++// Backpressure for the fixed TGL scheduler's 512-entry per-stamp software queue.
++// Native owns enqueue, reference counts, notification and every stamp write.
++#ifndef kern_tgl_push_wait_hpp
++#define kern_tgl_push_wait_hpp
++#include <stdint.h>
++#include <stddef.h>
++namespace TGLPushWait {
++constexpr uint32_t Slots=512, NativeSleeps=25000;
++using NoFaultCopy=uint64_t (*)(uint64_t,uint64_t,uint64_t);
++// Import stubs and GOT slots may live in a KC region outside this kext.
++// Keep their reads bounded, canonical and nofault; no MMIO or driver calls.
++inline bool kernelRead(NoFaultCopy copy,uintptr_t address,void *output,size_t size) {
++ if(!copy||!size||size>8||(address>>47)!=0x1FFFF||address>UINTPTR_MAX-(size-1))return false;
++ return copy(address,reinterpret_cast<uintptr_t>(output),size)==size;
++}
++struct Snapshot {
++ uintptr_t queue{},stamps{},streamer{},owner{},task{},state{};
++ uint64_t retired{},pushed{},head{};
++ uint32_t index{},own{},dependency{},target{},observed{},flags{};
++ bool dependent{};
++};
++// Memory and the native getStamps leaf are boundaries; the same layout reader
++// is exercised by CPU fixtures with an address-space adapter.
++template<class Memory> bool capture(Memory &m,uintptr_t scheduler,uintptr_t context,Snapshot &s) {
++ uintptr_t state{},owner{},task{},streamOwner{},streamScheduler{};int32_t index{};uint8_t engine{};
++ if(!m.read(context+0xB8,state)||!m.read(state+0x20,index)||index<0||index>=64 ||
++    !m.read(scheduler+0x10,owner)||!m.read(owner+0x150,task)||
++    !m.read(scheduler+0xAA0+uintptr_t(index)*8,s.queue)||
++    !m.read(context+0x6C,engine)||engine>=5||
++    !m.read(scheduler+0xCA0+uintptr_t(engine)*8,s.streamer)||
++    !m.read(s.streamer+0x10,streamOwner)||streamOwner!=owner||
++    !m.read(s.streamer+0x20,streamScheduler)||streamScheduler!=scheduler) return false;
++ s.index=uint32_t(index);s.owner=owner;s.task=task;s.state=state;s.stamps=m.getStamps(task);
++ if(!s.stamps||!m.read(s.queue+0x4000,s.retired)||!m.read(s.queue+0x4048,s.pushed)||
++    s.retired>=Slots||s.pushed>=Slots||!m.read(s.stamps+uintptr_t(index)*64,s.own))return false;
++ const uintptr_t wait=s.streamer+0x1400+uintptr_t(index)*32;
++ if(!m.read(wait,s.head)||!m.read(wait+8,s.flags)||!m.read(wait+12,s.target))return false;
++ s.dependency=s.flags&0xFFFF;
++ s.dependent=s.head&&(s.flags&0x10000)&&s.dependency<64;
++ if(s.dependent) {
++  uintptr_t head{};uint32_t flags{},target{};
++  if(!m.read(s.stamps+uintptr_t(s.dependency)*64,s.observed)||
++     !m.read(wait,head)||!m.read(wait+8,flags)||!m.read(wait+12,target))return false;
++  // Interrupts can replace a wait record during observation. Do not interpret
++  // a mixed record as progress or retain its dependency across that change.
++  s.dependent=head==s.head&&flags==s.flags&&target==s.target;
++ }
++ return true;
++}
++inline bool full(const Snapshot&s){return ((s.pushed+1)&(Slots-1))==s.retired;}
++inline bool forward(uint32_t before,uint32_t after){return int32_t(after-before)>0;}
++inline bool reached(uint32_t value,uint32_t target){return int32_t(value-target)>=0;}
++enum Progress:uint32_t {Own=1,Dependency=2,Retired=4};
++inline uint32_t progress(const Snapshot&a,const Snapshot&b) {
++ uint32_t mask=forward(a.own,b.own)?Own:0;
++ if(a.retired!=b.retired)mask|=Retired;
++ if(a.dependent&&b.dependent&&a.head==b.head&&a.flags==b.flags&&a.target==b.target&&
++    !reached(a.observed,a.target)&&forward(a.observed,b.observed))mask|=Dependency;
++ return mask;
++}
++enum class Decision:uint8_t {Native,NoProgress};
++struct Result {Decision decision{Decision::Native};uint32_t sleeps{},ownProgress{},dependencyProgress{},retiredProgress{};bool waited{},delegated{};Snapshot first{},last{};};
++// Match the native retry allowance (including scheduling delay), rather than
++// shorten its 25,000 sleeps to a stricter wall-clock 2.5-second deadline.
++// The caller invokes native push exactly once on Native, and returns false on
++// NoProgress. It never returns true without native enqueue/notify succeeding.
++template<class Ops> Result wait(Ops &ops) {
++ Result r;
++ if(!ops.sample(r.first)){r.delegated=true;return r;}
++ r.last=r.first;
++ if(!full(r.last))return r;
++ r.waited=true;uint32_t remaining=NativeSleeps;
++ for(;;) {
++  ops.sleep();++r.sleeps;
++  Snapshot next{};
++  if(!ops.sample(next)||next.queue!=r.first.queue||next.stamps!=r.first.stamps||
++     next.streamer!=r.first.streamer||next.index!=r.first.index||next.owner!=r.first.owner||
++     next.task!=r.first.task||next.state!=r.first.state) {r.delegated=true;return r;}
++  if(!full(next)){r.last=next;return r;}
++  const uint32_t changed=progress(r.last,next);
++  if(changed&Retired)++r.retiredProgress;
++  if(changed&Own)++r.ownProgress;
++  if(changed&Dependency)++r.dependencyProgress;
++  r.last=next;
++  if(changed)remaining=NativeSleeps;
++  else if(!--remaining){r.decision=Decision::NoProgress;return r;}
++ }
++}
++}
++#endif
+--- a/WhateverXe/kern_xe.cpp
++++ b/WhateverXe/kern_xe.cpp
+@@ -3,6 +3,8 @@
+ int xePmRdmsrCarefully(uint32_t msr,uint32_t *lo,uint32_t *hi); // kern_xepm.cpp (kernel rdmsr_carefully, solved by Lilu)
+ #include <mach/clock.h>
+ #include <IOKit/IOMessage.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOWorkLoop.h>
+ #include <IOKit/graphics/IOGraphicsTypes.h>
+ //
+ //  kern_xe.cpp
+@@ -56,6 +58,9 @@
+ #include "kern_display13_fb_sysmem.hpp"
+ #include "kern_display13_fb_topology.hpp"
+ #include "kern_tgl_fb_binding.hpp"
++#include "kern_display13_resume_park.hpp"
++#include "kern_display13_s4_dsc.hpp"
++#include <IOKit/pwr_mgt/RootDomain.h>
+ #include "kern_display13_fb_irq.hpp"
+ #include "kern_display13_cursor.hpp"
+ #include "kern_display13_dbuf.hpp"
+@@ -66,6 +71,7 @@
+ #include "kern_adls_boot.hpp"
+ #include "kern_tgl_combo_signal.hpp"
+ #include "kern_display13_edp_keep.hpp"
++#include "kern_display13_edp_link.hpp"
+ #include "kern_display13_edp_blank.hpp"
+ #include "kern_display13_edp_auxbl.hpp"
+ #include "kern_tgl_panel_depth.hpp"
+@@ -94,6 +100,9 @@
+ #include "kern_tgl_same_tail.hpp"
+ #include "kern_tgl_submit_history.hpp"
+ #include "kern_tgl_hang_select.hpp"
++#include "kern_xelp_video_irq.hpp"
++#include "kern_tgl_push_wait.hpp"
++#include <kern/sched_prim.h>
+ #include "kern_tgl_recovery.hpp"
+ #include "kern_tgl_recovery_post.hpp"
+ #include "kern_tgl_reset_fix.hpp"
+@@ -110,6 +119,8 @@
+ #include <IOKit/IOSubMemoryDescriptor.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOEventSource.h>
++#include <kern/thread_call.h>
++#include <kern/clock.h>
+ #include <IOKit/IOFilterInterruptEventSource.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <libkern/c++/OSSerialize.h>
+@@ -317,6 +328,23 @@
+ 
+ 
+ // Exact donor parameter, initialized by its C++ constructor before start().
++struct TGLPushImportRead {
++    TGLPushWait::NoFaultCopy copy;
++    bool operator()(uintptr_t address,void *output,size_t size) const {
++        return TGLPushWait::kernelRead(copy,address,output,size);
++    }
++};
++struct TGLPushMemory {
++    uintptr_t getter;
++    template<class T> bool read(uintptr_t address,T &value) {
++        if((address>>47)!=0x1FFFF || address>UINTPTR_MAX-sizeof(T))return false;
++        value=*reinterpret_cast<const volatile T *>(address);return true;
++    }
++    uintptr_t getStamps(uintptr_t task) {
++        if(!getter||(task>>47)!=0x1FFFF)return 0;
++        return reinterpret_cast<uintptr_t (*)(void *)>(getter)(reinterpret_cast<void *>(task));
++    }
++};
+ static uint64_t *tglBlitScratchSize;
+ static uint64_t tglPPGTTClass;
+ static uintptr_t tglExtendedBufferReturn;
+@@ -5171,7 +5199,8 @@
+     bool watermarkFaulted {};
+     bool engineEnabled {};
+     // Shared reset generation; output callbacks consume it independently.
+-    uint32_t restoreEpoch {};
++    uint32_t restoreEpoch {},s4DscEpoch {},s4DscReadback {};
++    bool s4SharedRetry {};
+     bool restorePending {};
+     volatile uintptr_t arbitrationWriterBase {}; // Qualified in sleepable engine context.
+     IOLock *lock {};
+@@ -5526,6 +5555,19 @@
+         return map && map->getVirtualAddress() && map->getLength()==0x1000000 && r<=0x1000000-4;
+     }
+ };
++// S4 resume park: exactly the pipe A / transcoder A / combo DDI registers that
++// Display13ResumePark::park writes. Reads are unrestricted within the BAR. A
++// register outside the list is not written and the park stops (Denied).
++struct Display13FBResumeParkIO : Display13FBBootIO {
++    explicit Display13FBResumeParkIO(IOMemoryMap *m):Display13FBBootIO{m} {}
++    bool write(uint32_t r,uint32_t v) {
++        static constexpr uint32_t allowed[] {0x70180,0x7019C,0x70008,0x68170,0x68174,0x68180,0x68270,0x68274,0x68280,
++            0x60404,0x60400,0x64000,0x64100,0x64200,0x60540,0x46140,0x7027C,0x7037C,0x7017C};
++        for(auto a:allowed)if(a==r) {*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+r)=v;return true;}
++        return false;
++    }
++    void delay(){IODelay(100);}
++};
+ struct Display13FBTCIO : Display13FBTCAuxIO {
+     OSObject *object;Display13Power::Result linkResult;
+     Display13FBTCIO(OSObject *p,unsigned t):Display13FBTCAuxIO{display13FBPower.map,t},object(p) {}
+@@ -7696,6 +7738,13 @@
+         root->setProperty("WEXEDPDSCAfterModeFirst",&live,sizeof(live));
+         if(auto d=OSData::withBytesNoCopy(display13VBLTrace,sizeof(display13VBLTrace))) {root->setProperty("WEXVBLTrace",d);d->release();}
+         display13PublishProfileCounters(root);
++    }
++    if(c.s4DscReadback && c.s4DscReadback==c.restoreEpoch) {
++        // Preserve the first post-modeset sample even if the next call only flips a plane.
++        uint32_t receipt[]={1,c.restoreEpoch,call};
++        c.s4DscReadback=0;
++        root->setProperty("WEXS4DSCAfter",&live,sizeof(live));
++        root->setProperty("WEXS4DSCAfterID",receipt,sizeof(receipt));
+     }
+     root->setProperty("WEXEDPDSCAfterMode",&live,sizeof(live));
+     root->setProperty("WEXEDPDSCAfterModeCall",call,32);
+@@ -7971,25 +8020,104 @@
+ static volatile uint32_t display13EDPKeepCalls=0,display13EDPKeepKept=0;
+ // -wex-edp-auxbl: the panel port, as last seen answering a native DPCD read.
+ static void *display13EDPAuxBLPort=nullptr;
++static uint32_t tglS0Epoch {};
++static bool display13WakeTrainingEnabled() {
++ if(!__atomic_load_n(&tglS0Epoch,__ATOMIC_ACQUIRE))return false;
++ static int enabled=-1;
++ int value=__atomic_load_n(&enabled,__ATOMIC_RELAXED);
++ if(value<0) {
++  value=checkKernelArgument("-wex-edp-wake-training") ? 1 : 0;
++  __atomic_store_n(&enabled,value,__ATOMIC_RELAXED);
++ }
++ return value==1;
++}
++static Display13EDPLink::State display13EDPLink;
++static Display13EDPLink::Order display13EDPOrder;
++static uint32_t display13EDPLinkConfigs=0,display13EDPLinkLast[3]={UINT32_MAX,0,UINT32_MAX};
++static uint32_t display13EDPOrderLast[3]={0,0,UINT32_MAX};
++static void display13EDPLinkPublish() {
++ auto &c=display13FBPower;
++ IOLockLock(c.lock);
++ const auto &o=display13EDPOrder;
++ uint32_t record[15]={2,display13EDPLink.assrHidden,display13EDPLink.intervalMasked,display13EDPLinkConfigs,
++  display13EDPLinkLast[0],display13EDPLinkLast[1],display13EDPLinkLast[2],display13EDPLink.tps4Hidden,
++  o.holds,o.joined,o.delivered,o.replaced,display13EDPOrderLast[0],display13EDPOrderLast[1],display13EDPOrderLast[2]};
++ IOLockUnlock(c.lock);
++ IORegistryEntry::getRegistryRoot()->setProperty("WEXEDPLink",record,sizeof(record));
++}
+ uint32_t XE::wrapDisplay13ReadAUX(void *port,uint32_t address,void *data,uint32_t length) {
+  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
+- IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
++ namespace L=Display13EDPLink;
++ IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);
++ const auto first=ready ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
++ const bool deliver=display13WakeTrainingEnabled() && first<2 && (callbackXE->adlnOutputWiring.panel&(1U<<first)) && L::read(display13EDPOrder)==L::Step::Deliver;
++ uint8_t held=display13EDPOrder.pattern;IOLockUnlock(c.lock);
+  if(!ready)return kIOReturnNotReady;
++ if(deliver) {FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,L::TrainingPatternSet,&held,1);display13EDPLinkPublish();}
+  const auto r=FunctionCast(wrapDisplay13ReadAUX,callbackXE->orgDisplay13ReadAUX)(port,address,data,length);
+  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);
+  const auto ddi=complete ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
+  const bool panel=ddi<2 && (callbackXE->adlnOutputWiring.panel&(1U<<ddi));IOLockUnlock(c.lock);
++ if(!r && complete && panel && display13WakeTrainingEnabled()) {
++  IOLockLock(c.lock);
++  const auto before=display13EDPLink.assrHidden+display13EDPLink.intervalMasked+display13EDPLink.tps4Hidden;
++  L::view(display13EDPLink,address,static_cast<uint8_t *>(data),length);
++  const bool changed=display13EDPLink.assrHidden+display13EDPLink.intervalMasked+display13EDPLink.tps4Hidden!=before;
++  IOLockUnlock(c.lock);
++  if(changed)display13EDPLinkPublish();
++ }
+  if(!r && complete && panel && display13EDPKeep())Display13EDPKeep::capLinkCaps(address,static_cast<uint8_t *>(data),length,AlderLakeN::admitDSCPanel);
+  if(!r && complete && panel)__atomic_store_n(&display13EDPAuxBLPort,port,__ATOMIC_RELEASE);
+  return r ? r : complete ? 0 : kIOReturnNotReady;
+ }
+ uint32_t XE::wrapDisplay13WriteAUX(void *port,uint32_t address,void *data,uint32_t length) {
+  auto &c=display13FBPower;if(!c.lock)return kIOReturnNotReady;
+- IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);IOLockUnlock(c.lock);
++ namespace L=Display13EDPLink;
++ const auto bytes=static_cast<const uint8_t *>(data);
++ IOLockLock(c.lock);const bool ready=display13AUXReady(port,false);
++ const auto ddi=ready ? Display13FBMemory::field<uint32_t>(port,0x120) : UINT32_MAX;
++ const bool panel=display13WakeTrainingEnabled() && ddi<2 && (callbackXE->adlnOutputWiring.panel&(1U<<ddi));
++ const auto step=panel ? L::write(display13EDPOrder,address,bytes,length) : L::Step::Pass;
++ uint8_t held=display13EDPOrder.pattern;IOLockUnlock(c.lock);
+  if(!ready)return kIOReturnNotReady;
+- const auto r=FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,address,data,length);
+- IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
+- return r ? r : complete ? 0 : kIOReturnNotReady;
++ const auto send=[&](uint32_t at,void *buffer,uint32_t count) {
++  return FunctionCast(wrapDisplay13WriteAUX,callbackXE->orgDisplay13WriteAUX)(port,at,buffer,count);
++ };
++ const auto finish=[&](uint32_t r) {
++  IOLockLock(c.lock);const bool complete=display13AUXReady(port,false);IOLockUnlock(c.lock);
++  return r ? r : complete ? 0 : kIOReturnNotReady;
++ };
++ if(step==L::Step::Hold) {display13EDPLinkPublish();return 0;}
++ if(step==L::Step::Deliver) {send(L::TrainingPatternSet,&held,1);display13EDPLinkPublish();}
++ if(step==L::Step::Join) {
++  if(L::clockRecovery(held)) {
++   const auto read=[&](uint32_t reg) {
++    IOLockLock(c.lock);Display13FBPowerIO io{c.map};
++    const auto v=io.readable(reg) ? io.read(reg) : UINT32_MAX;
++    IOLockUnlock(c.lock);return v;
++   };
++   const auto waited=L::waitBufferActive(read,[](uint32_t us){IODelay(us);},ddi);
++   IOLockLock(c.lock);
++   display13EDPOrderLast[0]=waited;if(waited>=L::BufferWaitUs)++display13EDPOrderLast[1];
++   IOLockUnlock(c.lock);
++  }
++  uint8_t joined[1+L::MaxLanes];const auto count=L::join(held,bytes,length,joined);
++  const auto r=send(L::TrainingPatternSet,joined,count);
++  IOLockLock(c.lock);display13EDPOrderLast[2]=r;IOLockUnlock(c.lock);
++  display13EDPLinkPublish();
++  return finish(r);
++ }
++ if(panel && L::startsLinkConfig(address,bytes,length)) {
++  uint8_t power=L::PowerD0,coding=L::Coding8b10b;
++  uint32_t powered=kIOReturnNotReady,tries=0;
++  while(tries<3 && (powered=wrapDisplay13WriteAUX(port,L::SetPower,&power,1))) {++tries;IOSleep(1);}
++  const auto coded=wrapDisplay13WriteAUX(port,L::ChannelCoding,&coding,1);
++  IOLockLock(c.lock);
++  ++display13EDPLinkConfigs;display13EDPLinkLast[0]=powered;display13EDPLinkLast[1]=tries;display13EDPLinkLast[2]=coded;
++  IOLockUnlock(c.lock);
++  display13EDPLinkPublish();
++ }
++ return finish(send(address,data,length));
+ }
+ // G phase 2 experiments: native AUX transfer on the panel port last seen answering, with the
+ // Display13 power checks of wrapDisplay13Read/WriteAUX but without the -wex-edp-keep link caps
+@@ -10327,6 +10455,13 @@
+ // uncompressed at 2880x1800@120, 8 bpc, four HBR2 lanes, so let the donor run
+ // its complete mode set on the capped HBR2 caps, after clearing the pipe A
+ // VDSC and DSC joiner enables it never programs.
++// Dedicated writer only for a checked DSS_CTL2 == LEFT_BRANCH_VDSC_ENABLE.
++// Does not widen the resume park or shared resource write allowlists.
++struct Display13S4SourceIO {
++ static void clear(IOMemoryMap *map) {
++  *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()+0x78004)=0;
++ }
++};
+ static bool display13DSCRetrainLink(void *path) {
+  static int v=-1;if(v<0)v=checkKernelArgument("-wex-edp-dsc-retrain") ? 1 : 0;
+  auto &c=display13FBPower;
+@@ -10413,6 +10548,70 @@
+   SYSLOG("igfx","eDP keep: firmware link kept on DDI %u, pipe A (sink status %02x %02x %02x)",record.ddi,record.status[0],record.status[1],record.status[2]);
+  else if(!keep && record.call==1)
+   SYSLOG("igfx","eDP keep: firmware link not kept (reasons 0x%x, state %u, sink status %02x %02x %02x)",reasons,record.state,record.status[0],record.status[1],record.status[2]);
++ // Claim a ticket only for the first failed keep on the parked boot path.
++ // A later shared loss invalidates the ticket. Do not change the donor's
++ // complete/partial modeset decision or perform AUX inside the lock.
++ if(!keep && record.pipe==0 && record.ddi==0 && port && p && AlderLakeN::admitDSCPanel) {
++  namespace D=Display13S4DSC;
++  D::Record d {};
++  IOLockLock(c.lock);
++  if(c.s4DscEpoch && c.s4DscEpoch==c.restoreEpoch && c.controller==controller &&
++     c.bootPanel && c.bridge.bootAdopted && c.bridge.bootPort==0 &&
++     c.bridge.bootPath==reinterpret_cast<uintptr_t>(path) && !c.restorePending) {
++   d.epoch=c.s4DscEpoch;c.s4DscEpoch=0;
++  }
++  IOLockUnlock(c.lock);
++  if(d.epoch) {
++   d.reason=reasons;
++   if((reasons&K::Blocking)==(K::NoSource|K::PipeOff) && record.portLanes==2 && record.portRate==10 &&
++      record.state==1 && D::plan(params,d) && s->orgDisplay13ReadAUX && s->orgDisplay13WriteAUX) {
++    auto ready=[&]() {
++     return c.restoreEpoch==d.epoch && !c.restorePending && c.engineEnabled && !c.clockStopped &&
++       c.controller==controller && c.bootPanel && c.bridge.bootAdopted && c.bridge.bootPort==0 &&
++       c.bridge.bootPath==reinterpret_cast<uintptr_t>(path) &&
++       Display13FBMemory::field<void *>(path,0x3648)==port &&
++       Display13FBMemory::field<uint32_t>(path,0x3640)==0 &&
++       Display13FBMemory::field<uint32_t>(port,0x120)==0 && display13AUXReady(port,false);
++    };
++    auto stopped=[&]() {
++     if(!ready() || !c.map)return false;
++     Display13FBBootIO io{c.map};
++     return io.readable(0x78004) && Display13FBIRQ::powered(io.read(Display13FBIRQ::Driver),0) &&
++       Display13FBIRQ::consumersStopped(io,7,c.transcoders) &&
++       (io.read(0x64000)&0x80000080U)==0x80 && !(io.read(0x60540)&0x80000000U) &&
++       io.read(0x60404)==8 && io.read(0x78000)==0;
++    };
++    auto source=[&](bool clear,uint32_t expected,uint32_t &value) {
++     IOLockLock(c.lock);
++     bool ok=stopped();
++     if(ok) {
++      Display13FBBootIO io{c.map};
++      value=io.read(0x78004);
++      ok=value!=D::Unknown && (expected==D::Unknown || expected==value);
++      if(ok && clear && value==D::Left) {
++       Display13S4SourceIO::clear(c.map);
++       value=io.read(0x78004);
++      }
++      if(clear && value)ok=false;
++     }
++     IOLockUnlock(c.lock);return ok;
++    };
++    auto aux=[&](bool write,uint8_t &value) {
++     IOLockLock(c.lock);const bool ok=stopped();IOLockUnlock(c.lock);
++     if(!ok)return false;
++     const auto err=write ? FunctionCast(wrapDisplay13WriteAUX,s->orgDisplay13WriteAUX)(port,0x160,&value,1)
++                          : FunctionCast(wrapDisplay13ReadAUX,s->orgDisplay13ReadAUX)(port,0x160,&value,1);
++     IOLockLock(c.lock);const bool valid=ready();IOLockUnlock(c.lock);
++     return !err && valid;
++    };
++    d.status=D::transition(d,source,aux);
++    IOLockLock(c.lock);
++    if(c.restoreEpoch==d.epoch && !c.restorePending)c.s4DscReadback=d.epoch;
++    IOLockUnlock(c.lock);
++   }
++   root->setProperty("WEXS4DSC",&d,sizeof(d));
++  }
++ }
+  return keep ? false : update;
+ }
+ // -wex-edp-blank (Display13EDPBlank): AppleIntelFramebuffer::setFramebufferPowerState
+@@ -13553,9 +13752,32 @@
+ 	return c.engineEnabled;
+ }
+ 
++// The display owner lock protects these decisions. PW1 can already be on
++// because boot.efi lit the panel after S4. A ready power well alone does not
++// prove that the OS GGTT scanout selection or DDB allocations survived.
++// No cached hibernate state: the kernel updates this OSData in place.
++static bool display13S4SharedCandidate() {
++    auto &c=display13FBPower;
++    if(!c.bootPanel || !c.bridge.begun || !c.bridge.bootAdopted || c.bridge.bootPort!=0 ||
++       c.transcoders.dsi0Pipe!=UINT32_MAX || !c.map ||
++       !checkKernelArgument("-wex-s4-shared") || !checkKernelArgument("-wex-resume-park") ||
++       !checkKernelArgument("-wex-s4-dsc"))return false;
++    auto pm=IOService::getPMRootDomain();
++    uint32_t state=0;
++    if(!pm || !WIOKit::getOSDataValue(pm,"IOHibernateState",state) || state!=2)return false;
++    Display13FBBootIO io{c.map};
++    if(!io.readable(0x42084))return true; // require a guarded check, never an engine-only enable
++    const auto ggtt=io.read(0x42084);
++    return ggtt==UINT32_MAX || !(ggtt&Display13ResumePark::GGTTMode);
++}
++
+ void XE::wrapAlderLakeNEngineEnable(void *power) {
+ 	auto &c=display13FBPower;if(!c.lock)return;
+-	IOLockLock(c.lock);enableDisplay13EngineLocked(power);IOLockUnlock(c.lock);
++	IOLockLock(c.lock);
++    // Power-reference callbacks may arrive before the global restore.
++    if(c.s4SharedRetry || display13S4SharedCandidate())restoreDisplay13ResourcesLocked(power,true);
++    else enableDisplay13EngineLocked(power);
++    IOLockUnlock(c.lock);
+ }
+ 
+ bool xePmS2idleActive();
+@@ -13787,10 +14009,34 @@
+     if(driver==UINT32_MAX)return false;
+     // The donor also restores from its low-power exit with waking=false.
+     // Hardware state, not that hint, determines whether shared state was lost.
+-    const bool lost=!(driver&3) || c.bridge.state.suspended;
++    // Recheck under the workloop gate. A real suspended/rails-off wake
++    // follows the original restoration path. For a retained PW1 require
++    // matching firmware ownership or a completely idle display before
++    // promoting the loss. An ambiguous active peer cannot be parked.
++    const bool railsLost=!(driver&3) || c.bridge.state.suspended;
++    const bool inspectS4=!c.restorePending && !railsLost && display13S4SharedCandidate();
++    if(inspectS4) {
++        const auto ggtt=io.read(0x42084);
++        const bool readable=ggtt!=UINT32_MAX && !(ggtt&Display13ResumePark::GGTTMode);
++        const bool idle=readable && Display13FBIRQ::consumersStopped(io,7,c.transcoders);
++        Display13ResumePark::Result proof {};
++        const bool panel=readable && !idle && Display13FBIRQ::powered(driver,0) &&
++            Display13ResumePark::qualify(io,c.transcoders,callbackXE->adlnOutputWiring.panel,proof,false,true) &&
++            proof.port==0 && proof.cmtgSecondary && proof.trans==0x8a000102 &&
++            io.read(0x78000)==0 && io.read(0x78004)==0x80000000U;
++        const bool safe=(idle || panel) && driver==io.read(Display13Power::Driver) &&
++            ggtt==io.read(0x42084) && !c.dbuf.faulted && !c.dbuf.updating && !c.bridge.auxBusy();
++        uint32_t entry[]={1,c.restoreEpoch,driver,ggtt,uint32_t(c.engineEnabled),uint32_t(c.clockStopped),
++            uint32_t(idle),uint32_t(panel),uint32_t(safe),proof.trans,c.dbuf.selected,c.dbuf.updating,proof.planes,
++            Display13FBIRQ::powered(driver,0)?io.read(0x70180):UINT32_MAX};
++        IORegistryEntry::getRegistryRoot()->setProperty("WEXS4SharedEntry",entry,sizeof(entry));
++        if(!safe)return false;
++        c.s4SharedRetry=true;
++    }
++    const bool lost=railsLost || inspectS4;
+     if(!lost && !c.restorePending && !c.bridge.state.suspended && c.engineEnabled && !c.clockStopped)return true;
+     if(lost && !c.restorePending) {
+-        ++c.restoreEpoch;c.restorePending=true;
++        ++c.restoreEpoch;c.restorePending=true;c.s4DscEpoch=0;c.s4DscReadback=0;
+         c.dbuf.restorePending|=c.dbuf.selected;
+         for(unsigned tc=0;tc<4;++tc) {
+             c.tcMode[tc].notePowerLoss();c.tcSignalReady[tc]=false;c.tcDPLink[tc]={};
+@@ -13820,7 +14066,37 @@
+     result=Display13Power::restore(io,c.bridge.state,c.restorePending,selectDSI);
+     if(result.status==Display13Power::Status::Complete && c.restorePending) {
+         // No clock/MBUS writes after any output starts scanning out.
+-        if(!Display13FBIRQ::consumersStopped(io,7,c.transcoders))result.status=Display13Power::Status::NotReady;
++        // Hibernation resume: firmware/boot.efi relit the internal eDP on pipe
++        // A for the resume preview. Opt-in: park only that scanout, then
++        // require every consumer stopped exactly as after an S3 power loss.
++        if(checkKernelArgument("-wex-resume-park") && !Display13FBIRQ::consumersStopped(io,7,c.transcoders)) {
++            Display13FBResumeParkIO parkIO{c.map};
++            const auto park=Display13ResumePark::park(parkIO,c.transcoders,callbackXE->adlnOutputWiring.panel,false,c.s4SharedRetry);
++            uint32_t parkRecord[16] {1,static_cast<uint32_t>(park.status),park.stage,park.writes,park.port,
++                park.lastReg,park.expected,park.observed,park.conf,park.trans,park.buffer,park.clock,park.transport,
++                park.planes,park.chicken,park.cmtgSecondary?park.ctl2|0x100U:park.ctl2};
++            IORegistryEntry::getRegistryRoot()->setProperty("WEXResumeFirmwarePark",parkRecord,sizeof(parkRecord));
++            if(park.status==Display13ResumePark::Status::Complete && park.port==0 && park.cmtgSecondary &&
++               park.trans==0x8A000102 && checkKernelArgument("-wex-s4-dsc")) {
++                // XNU IOHibernateState is OSData backed by gIOHibernateState.
++                // Only 2 means booted and restored from the hibernate image.
++                uint32_t h=UINT32_MAX;
++                auto pm=IOService::getPMRootDomain();
++                if(pm && WIOKit::getOSDataValue(pm,"IOHibernateState",h) && h==2)
++                    c.s4DscEpoch=c.restoreEpoch;
++                uint32_t ticket[]={1,c.restoreEpoch,h,c.s4DscEpoch};
++                IORegistryEntry::getRegistryRoot()->setProperty("WEXS4DSCArm",ticket,sizeof(ticket));
++            }
++            if(park.status!=Display13ResumePark::Status::Complete) {
++                result.status=Display13Power::Status::NotReady;
++            } else {
++                auto &irq=display13FBIRQ;
++                const auto saved=IOSimpleLockLockDisableInterrupt(irq.lock);
++                irq.rearmPending=true;
++                IOSimpleLockUnlockEnableInterrupt(irq.lock,saved);
++            }
++        }
++        if(result.status!=Display13Power::Status::Complete || !Display13FBIRQ::consumersStopped(io,7,c.transcoders))result.status=Display13Power::Status::NotReady;
+         else {
+             cold[4]=io.read(0x4438C);
+             if(cold[4]!=c.dbuf.mbus)
+@@ -13839,7 +14115,13 @@
+     cold[6]=static_cast<uint32_t>(result.status);cold[7]=c.bridge.state.deferredTC;
+     const bool ready=result.status==Display13Power::Status::Complete &&
+         ((c.engineEnabled && !c.restorePending && !c.clockStopped) || enableDisplay13EngineLocked(power));
+-    if(ready)c.restorePending=false;
++    if(c.s4SharedRetry) {
++        uint32_t done[]={1,c.restoreEpoch,uint32_t(ready),uint32_t(result.status),uint32_t(c.engineEnabled),
++            uint32_t(c.clockStopped),uint32_t(c.bridge.state.faulted),uint32_t(c.clockFaulted),
++            uint32_t(c.dbuf.faulted),c.dbuf.restorePending,c.s4DscEpoch,io.read(0x42084),c.firstFaultLine};
++        IORegistryEntry::getRegistryRoot()->setProperty("WEXS4SharedDone",done,sizeof(done));
++    }
++    if(ready){c.restorePending=false;c.s4SharedRetry=false;}
+     else if(result.status==Display13Power::Status::Complete)result.status=Display13Power::Status::NotReady;
+     // A read/preflight rejection retains the pending generation. Partial
+     // hardware failures are already latched by the resource that owns them.
+@@ -13881,7 +14163,7 @@
+     IOLockLock(c.lock);
+     if(controller!=c.controller || !c.bridge.begun){IOLockUnlock(c.lock);return true;}
+     Display13FBBootIO io{c.map};const auto driver=io.read(Display13Power::Driver);
+-    const bool needed=c.restorePending || c.bridge.state.suspended || !(driver&3);
++    const bool needed=c.restorePending || c.bridge.state.suspended || !(driver&3) || display13S4SharedCandidate();
+     const bool ready=driver!=UINT32_MAX && (!needed || restoreDisplay13ResourcesLocked(c.power,true));
+     unsigned ddi=UINT32_MAX;bool connected=false;
+     const auto pipe=Display13FBMemory::boundPipe(c.pipe,fb);
+@@ -14773,8 +15055,165 @@
+ 	adlnTaskBoundaryReady=ready;
+ 	IORegistryEntry::getRegistryRoot()->setProperty("N97TaskBoundaryPatchReady",ready);
+ 	return ready;
++}
++
++// XELP video IRQ ownership: shared bank1 latch, retry and lifecycle.
++namespace {
++struct XELPVideoIRQIO {
++ volatile uint8_t *bar;
++ uint32_t read(uint32_t reg) {return *reinterpret_cast<volatile uint32_t *>(bar+reg);}
++ void write(uint32_t reg,uint32_t value) {*reinterpret_cast<volatile uint32_t *>(bar+reg)=value;}
++ uint64_t now() {uint64_t tick,ns;clock_get_uptime(&tick);absolutetime_to_nanoseconds(tick,&ns);return ns;}
++};
++using XELPIRQRead=void (*)(void *,uint64_t *,uint32_t);
++static XELPIRQRead xelpIRQBank0[4] {};
++static void (*xelpIRQDispatch)(void *,const uint64_t *);
++static void (*xelpIRQWake)(void *,bool,unsigned);
++static IOSimpleLock *xelpIRQLock;
++static IOTimerEventSource *xelpIRQTimer;
++static IOWorkLoop *xelpIRQLoop;
++static thread_call_t xelpIRQCall;
++static bool xelpIRQInstalled;
++static OSObject *xelpIRQBridge;
++static XELPVideoIRQ::State xelpIRQState;
++static bool xelpIRQEnabled,xelpIRQArmed;
++static XELPVideoIRQIO xelpIRQIO(void *bridge) {
++ auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(bridge)+0x10);
++ return {*reinterpret_cast<volatile uint8_t **>(owner+0x1240)};
+ }
++static void xelpIRQArm() {
++ if(xelpIRQState.pending && !xelpIRQArmed) {
++  xelpIRQArmed=true;
++  if(xelpIRQCall) {
++   uint64_t deadline;
++   clock_interval_to_deadline(xelpIRQState.delayMS,kMillisecondScale,&deadline);
++   thread_call_enter_delayed(xelpIRQCall,deadline);
++  } else {
++   xelpIRQTimer->setTimeoutMS(xelpIRQState.delayMS);
++  }
++ }
++}
++static void xelpIRQRetry(OSObject *,IOTimerEventSource *) {
++ // Dedicated WEX loop: native stop holds IOAccel locks that the accelerator
++ // workloop GART collector also needs. Never join that native gate here.
++ // All native leaves below already run on the hardware IRQ path; no sleeping
++ // IOAccel calls are made. Stop joins this source before releasing the bridge.
++ const auto entryPrior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
++ auto bridge=xelpIRQEnabled ? xelpIRQBridge : nullptr;
++ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,entryPrior);
++ if(!bridge)return;
++ auto owner=*reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(bridge)+0x10);
++ xelpIRQWake(owner,true,4);
++ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
++ xelpIRQArmed=false;
++ uint64_t events=0;
++ // Stop can close admission while this callout is acquiring forcewake.
++ if(xelpIRQEnabled) {
++  auto io=xelpIRQIO(bridge);
++  XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),events,true);
++  xelpIRQArm();
++ }
++ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
++ // Only identities actually acquired above reach native callbacks. In
++ // particular, a retry/timeout never manufactures a stamp or a CSB event.
++ if(events)xelpIRQDispatch(bridge,&events);
++ xelpIRQWake(owner,false,4);
++}
++static void xelpIRQThreadRetry(thread_call_param_t,thread_call_param_t) {
++ xelpIRQRetry(nullptr,nullptr);
++}
++static bool xelpIRQPrepare() {
++ xelpIRQLock=IOSimpleLockAlloc();
++ if(!xelpIRQLock)return false;
+ 
++ // Acquire a working retry source before replacing the donor bank reader.
++ // It belongs to the plugin: restarting a bridge does not reattach the timer.
++ xelpIRQTimer=IOTimerEventSource::timerEventSource(
++  kIOTimerEventSourceOptionsPriorityWorkLoop,IORegistryEntry::getRegistryRoot(),xelpIRQRetry);
++ if(xelpIRQTimer) {
++  xelpIRQLoop=IOWorkLoop::workLoop();
++  if(xelpIRQLoop && xelpIRQLoop->addEventSource(xelpIRQTimer)==kIOReturnSuccess) {
++   xelpIRQTimer->enable();
++   return true;
++  }
++  OSSafeReleaseNULL(xelpIRQLoop);
++  OSSafeReleaseNULL(xelpIRQTimer);
++ }
++ xelpIRQCall=thread_call_allocate_with_options(xelpIRQThreadRetry,nullptr,
++  THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
++ if(xelpIRQCall)return true;
++ IOSimpleLockFree(xelpIRQLock);xelpIRQLock=nullptr;
++ return false;
++}
++static bool xelpIRQBind(void *bridge) {
++ if(!xelpIRQInstalled)return true; // The donor still owns both banks.
++ if(xelpIRQBridge)return xelpIRQBridge==bridge;
++ xelpIRQBridge=static_cast<OSObject *>(bridge);xelpIRQBridge->retain();
++ return true;
++}
++static void xelpIRQStart(void *bridge) {
++ if(xelpIRQBridge!=bridge)return;
++ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
++ // Native class-enable clears old IIRs and initializes masks. This is an
++ // explicit epoch invalidation, not a successful delivery of pending work.
++ XELPVideoIRQ::retire(xelpIRQState);
++ // getGPUInfo publishes native engine types3/4/5 at +0x1300. The same
++ // fuse-driven enumeration selects native contexts/rings. A foreign identity
++ // cannot confer ownership on an engine absent from that enumeration.
++ auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(bridge)+0x10);
++ const auto native=*reinterpret_cast<uint64_t *>(owner+0x1300);
++ xelpIRQState.present=((native&8)?1U:0)|((native&16)?4U:0)|((native&32)?(1U<<31):0);
++ xelpIRQEnabled=true;
++ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
++}
++static IOReturn xelpIRQCancelTimer(OSObject *,void *,void *,void *,void *) {
++ xelpIRQTimer->cancelTimeout();
++ return kIOReturnSuccess;
++}
++static void xelpIRQStop(void *bridge) {
++ if(xelpIRQBridge!=bridge)return;
++ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
++ xelpIRQEnabled=false;xelpIRQArmed=false;
++ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
++ // Admission and rearming are closed. Join the last callback on its own
++ // execution context before dropping the bridge or allowing another epoch.
++ if(xelpIRQCall)thread_call_cancel_wait(xelpIRQCall);
++ else xelpIRQLoop->runAction(xelpIRQCancelTimer,nullptr);
++ // Retire
++ // after it finishes, so it cannot recreate an obligation in a dead epoch.
++ const auto finalPrior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
++ XELPVideoIRQ::retire(xelpIRQState);
++ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,finalPrior);
++ xelpIRQBridge->release();xelpIRQBridge=nullptr;
++ // The private loop, timer and spinlock are plugin-lifetime resources.
++}
++static bool xelpIRQSerialize(void *,void *,OSSerialize *serializer) {
++ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
++ const auto s=xelpIRQState;
++ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
++ const uint64_t q[]={1,s.pending,s.timeouts,s.foreign,s.unknown,s.retries,s.resolved,s.retired,
++  s.lastSelector,s.lastIdentity,s.delayMS};
++ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
++ const bool ok=data->serialize(serializer);data->release();return ok;
++}
++static void xelpVideoIRQ(void *bridge,uint64_t *events) {
++ auto io=xelpIRQIO(bridge);*events=0;
++ const auto master=io.read(0x190010);
++ if(master&1) {
++  const auto bank=io.read(0x190018);
++  if(bank) {for(auto read:xelpIRQBank0)read(bridge,events,bank);io.write(0x190018,bank);}
++ }
++ // Replace the entire bank1 owner, including VECS: a late VCS identity must
++ // never be consumed by native's position-based VECS reader (or vice versa).
++ const auto prior=IOSimpleLockLockDisableInterrupt(xelpIRQLock);
++ if((master&2) && xelpIRQEnabled && xelpIRQBridge==bridge) {
++  XELPVideoIRQ::service(io,xelpIRQState,io.read(XELPVideoIRQ::Bank),*events,false);
++  xelpIRQArm();
++ }
++ IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
++}
++}
++
+ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
+  // Framebuffer-only mode must never enter the donor accelerator probe.
+@@ -14992,6 +15431,7 @@
+ 			}
+ 			IORegistryEntry::getRegistryRoot()->setProperty("TGLHiZPageReservationReady",hizReady);
+ 			patcher.clearError();
++            const bool pushWaitReady=installTGLSchedulerPush(patcher,index,address,size);
+ 			// The original block emits type2 with Fast Clear Enable=0, a
+ 			// forbidden pairing. Only this exact emitter's type2 gains bit8.
+ 			const uint8_t ccsPSBlock[] {0xC1,0xE0,0x06,0x83,0xC8,0x02,0x66,0x41,0x89,0x87,0xA0,0,0,0,0x66,0x41,0xC7,0x87,0xA2,0,0,0,0x80,0x1F};
+@@ -15193,6 +15633,43 @@
+ 				auto loadSite=reinterpret_cast<uint8_t *>(address+0x3AA02);
+ 				hostOK=hostOK && size>0x3AA47 && !memcmp(loadSite,loadBlock,sizeof(loadBlock));
+ 				if (hostOK) hostOK=patcher.routeMultiple(index,host,arrsize(host),address,size);
++                // Qualify the complete parent bank owner, its native bank0
++                // readers and service consumer before installing retry ownership.
++                if(hostOK) {
++                 const char *symbol="__ZN17IGInterruptBridge22readAndClearInterruptsER8IGBitSetILm46EE";
++                 const uint8_t head[]={0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53};
++                 const uint8_t tail[]={0x44,0x89,0xb8,0x1c,0,0x19,0};
++                 const char *readers[]={
++                  "__ZN17IGInterruptBridge25readAndClearRCSInterruptsER8IGBitSetILm46EEj",
++                  "__ZN17IGInterruptBridge25readAndClearCCSInterruptsER8IGBitSetILm46EEj",
++                  "__ZN17IGInterruptBridge25readAndClearBCSInterruptsER8IGBitSetILm46EEj",
++                  "__ZN17IGInterruptBridge25readAndClearGuCInterruptsER8IGBitSetILm46EEj"};
++                 const uint32_t offsets[]={0x4b0c0,0x4b116,0x4b16c,0x4b1c2};
++                 hostOK=size>0x4B480 &&
++                  patcher.solveSymbol<mach_vm_address_t>(index,symbol,address,size)==address+0x4AFF0 &&
++                  !memcmp(reinterpret_cast<void *>(address+0x4AFF0),head,sizeof(head)) &&
++                  !memcmp(reinterpret_cast<void *>(address+0x4B0AF),tail,sizeof(tail));
++                 for(unsigned n=0;n<4 && hostOK;++n) {
++                  const auto method=patcher.solveSymbol<mach_vm_address_t>(index,readers[n],address,size);
++                  hostOK=method==address+offsets[n];xelpIRQBank0[n]=reinterpret_cast<XELPIRQRead>(method);
++                 }
++                 const auto service=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN17IGInterruptBridge17serviceInterruptsERK8IGBitSetILm46EE",address,size);
++                 const auto wake=patcher.solveSymbol<mach_vm_address_t>(index,"__ZN16IntelAccelerator22SafeForceWakeInterruptEbj",address,size);
++                 hostOK=hostOK && service==address+0x4B3A0 && wake==address+0x2DA26;
++                 xelpIRQDispatch=reinterpret_cast<decltype(xelpIRQDispatch)>(service);
++                 xelpIRQWake=reinterpret_cast<decltype(xelpIRQWake)>(wake);
++                 patcher.clearError();
++                 KernelPatcher::RouteRequest videoIRQ {symbol,xelpVideoIRQ};
++                 if(hostOK && xelpIRQPrepare()) {
++                  hostOK=patcher.routeMultiple(index,&videoIRQ,1,address,size);
++                  xelpIRQInstalled=hostOK;
++                 }
++                 if(xelpIRQInstalled)if(auto live=OSSerializer::forTarget(nullptr,xelpIRQSerialize)) {
++                  IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQState",live);live->release();
++                 }
++                 patcher.clearError();
++                }
++
+                 if (hostOK && adlnDetected) {
+                  KernelPatcher::RouteRequest wake {"__ZN16IntelAccelerator26SafeForceWakeMultithreadedEbjj",wrapAlderLakeNExecutionWake,orgAlderLakeNExecutionWake};
+                  hostOK=patcher.routeMultiple(index,&wake,1,address,size);
+@@ -15761,7 +16238,7 @@
+ 			// accelerator rejected before either native lifecycle callback.
+ 			const bool resourcesReady=(!tglGT2Detected || tglGT2Ready) &&
+ 				(!display12SmallGTDetected || display12SmallGTReady);
+-			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && ccsReady && hizReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
++			tglAcceleratorReady = resourcesReady && surfaceABIReady && adlnObserved && skuReady && urbReady && ccsReady && hizReady && pushWaitReady && ccsPSReady && ggttOK && observed && ok && gucOK && dmaWriteOK && hostOK && scratchOK && blitInitOK && tglMMIOUCReady && copyOK && auxAlignOK && iosCCSOK && ffModeOK && cpsOK && flushOK && tlbPreparserOK && semaphoreTLBOK && hangOK && recoveryOK && completionCacheOK && contextCacheOK;
+ 			// r201: resource/copy diagnostics are absent, not admission requirements.
+ 			IORegistryEntry::getRegistryRoot()->setProperty("TGLResourceDiagnosticsRemoved",true);
+ 			IORegistryEntry::getRegistryRoot()->setProperty("TGLAcceleratorAdmissionReady", tglAcceleratorReady);
+@@ -18456,7 +18933,7 @@
+ }
+ 
+ bool XE::wrapTGLAcceleratorEngine(IOService *that) {
+- if (callbackXE->adlnDetected) {
++ if (callbackXE->adlnDetected && (!checkKernelArgument("-wex-s0-csb-resync") || tglHost.startingOwner==that)) {
+   auto a=reinterpret_cast<uint8_t *>(that);
+   uint32_t caps[] {*reinterpret_cast<uint32_t *>(a+0x1120),*reinterpret_cast<uint32_t *>(a+0x1124),
+    *reinterpret_cast<uint32_t *>(a+0x1158),*reinterpret_cast<uint32_t *>(a+0x115C),
+@@ -18554,13 +19031,22 @@
+  auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(bridge)+0x10);
+  auto r=owner && owner==tglHost.owner ? tglFBIRQBegin(5,callbackXE->tglObservationController,
+   reinterpret_cast<uintptr_t>(bridge),reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
++ xelpIRQStop(bridge); // Join the previous epoch before native resets its latch/masks.
++ if(!xelpIRQBind(bridge)) {
++  IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",false);
++  SYSLOG("igfx","video IRQ bridge already owned");return;
++ }
+  FunctionCast(wrapTGLHostIRQClassEnable,callbackXE->orgTGLHostIRQClassEnable)(bridge);
++ xelpIRQStart(bridge);
++ IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",xelpIRQInstalled);
+  tglFBIRQEnd(r,0);
+ }
+ void XE::wrapTGLHostIRQClassDisable(void *bridge) {
+  auto owner=*reinterpret_cast<void **>(static_cast<uint8_t *>(bridge)+0x10);
+  auto r=owner && owner==tglHost.owner ? tglFBIRQBegin(6,callbackXE->tglObservationController,
+   reinterpret_cast<uintptr_t>(bridge),reinterpret_cast<uintptr_t>(__builtin_return_address(0))) : nullptr;
++ xelpIRQStop(bridge);
++ IORegistryEntry::getRegistryRoot()->setProperty("XELPVideoIRQReady",false);
+  FunctionCast(wrapTGLHostIRQClassDisable,callbackXE->orgTGLHostIRQClassDisable)(bridge);
+  tglFBIRQEnd(r,0);
+ }
+@@ -18859,10 +19345,19 @@
+  }
+  ~TGLCSBIO() { if (awake) tglCSBForceWake[wakeVariant](owner,false,7); }
+  void acquire() { if (!awake) {tglCSBForceWake[wakeVariant](owner,true,7);awake=true;} }
+- uint32_t readTail() {
+-  if (!mmioTail) return sampledTail=*reinterpret_cast<volatile uint32_t *>(hwsp+0xBC);
+-  acquire();return sampledTail=*reinterpret_cast<volatile uint32_t *>(bar+pointerReg)&15;
++ uint32_t readHWSPLastWrite() {
++  return *reinterpret_cast<volatile uint32_t *>(hwsp+0xBC);
+  }
++ uint32_t readMMIOPointer() {
++  return *reinterpret_cast<volatile uint32_t *>(bar+pointerReg);
++ }
++ uint32_t readTail() { return sampledTail=TGLCSB::readTail(*this); }
++ uint32_t readMode() {
++  return *reinterpret_cast<volatile uint32_t *>(bar+modeReg);
++ }
++ void writeMode(uint32_t value) {
++  *reinterpret_cast<volatile uint32_t *>(bar+modeReg)=value;
++ }
+  void readFence() { __asm__ volatile("lfence" ::: "memory"); }
+  uint64_t readEntry(uint32_t i) { return *reinterpret_cast<volatile uint64_t *>(hwsp+0x40+i*8); }
+  void writeEntry(uint32_t i,uint64_t v) { *reinterpret_cast<volatile uint64_t *>(hwsp+0x40+i*8)=v; }
+@@ -18884,13 +19379,104 @@
+   __asm__ volatile("mfence" ::: "memory");
+  }
+ };
++
++// Opt-in S0 Deep Idle CSB preservation (-wex-s0-csb-resync, #117 / #80).
++// Snapshots drained CSB state after native IntelAccelerator::systemWillSleep(),
++// drops spurious mid-sleep CSB interrupts, and preserves unchanged retained CSB
++// state on resetOnWake() without touching CSB_PTR or poisoning HWSP.
++struct TGLS0SleepRecord {
++ TGLCSB::WakeBaseline before {};
++ uint32_t elStatus {};
++ uintptr_t slots[4] {};
++ void *streamer {};
++ uint32_t epoch {};
++};
++static TGLS0SleepRecord tglS0Sleep[6];
++
++static mach_vm_address_t tglS0OrgWillSleep {};
++static mach_vm_address_t tglS0OrgDidWake {};
++static bool tglS0ResyncRequested {};
++static bool tglS0SleepHookRouted {};
++static volatile uint32_t tglS0AsleepMask {};
++static uint32_t tglS0Dropped[6] {};
++static uint32_t tglS0WakeTrace[6][16] {};
++static uint32_t tglS0WakeCount {};
++
++static void tglS0WrapWillSleep(void *accelerator) {
++ reinterpret_cast<void (*)(void *)>(tglS0OrgWillSleep)(accelerator);
++ const uint32_t epoch=__sync_add_and_fetch(&tglS0Epoch,1);
++ uint32_t asleep=0;
++ for (unsigned i=0;i<arrsize(tglS0Sleep);++i) {
++  auto &record=tglS0Sleep[i];auto &engine=tglCSBEngines[i];
++  __atomic_store_n(&record.epoch,0U,__ATOMIC_RELEASE);
++  record.before.valid=false;
++  record.elStatus=0;
++  record.streamer=engine.streamer;
++  if (!engine.streamer || !engine.hardwareReady ||
++      engine.state.error!=TGLCSB::Error::None) continue;
++  TGLCSBIO io(engine.streamer,0);io.acquire();
++  const auto pointer=io.readMMIOPointer();
++  const auto tail=io.readTail();
++  const auto mode=io.readMode();
++  const auto head=engine.state.head;
++  const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
++  const auto elStatus=(io.pointerReg>=0x3A0) ? *reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg-0x3A0+0x234) : 0U;
++  const auto idle=pointer!=UINT32_MAX && mode!=UINT32_MAX && (mode&8U) &&
++     head<TGLCSB::Capacity && tail==head && (pointer&0xFU)==head && active<=1;
++  record.before={pointer,tail,head,active,idle};
++  record.elStatus=elStatus;
++  for (unsigned j=0;j<4;++j)
++   record.slots[j]=*reinterpret_cast<uintptr_t *>(io.streamer+0x30+j*8);
++  __atomic_store_n(&record.epoch,epoch,__ATOMIC_RELEASE);
++  asleep|=(1U<<i);
++ }
++ __atomic_store_n(&tglS0AsleepMask,asleep,__ATOMIC_RELEASE);
++}
+ 
++static void tglS0WrapDidWake(void *accelerator) {
++ reinterpret_cast<void (*)(void *)>(tglS0OrgDidWake)(accelerator);
++ __atomic_store_n(&tglS0AsleepMask,0U,__ATOMIC_RELEASE);
++}
++
++// Fixed CPU-only lazy serializer; zero allocations in sleep/wake hot paths.
++static bool tglS0WakeTraceSerialize(void *,void *,OSSerialize *serializer) {
++ uint32_t out[4+6*16] {2,tglS0Epoch,tglS0WakeCount,tglS0SleepHookRouted};
++ for (unsigned i=0;i<6;++i)
++  for (unsigned j=0;j<16;++j)
++   out[4+i*16+j]=__atomic_load_n(&tglS0WakeTrace[i][j],__ATOMIC_RELAXED);
++ auto data=OSData::withBytes(out,sizeof(out));
++ if (!data) return false;
++ const bool success=data->serialize(serializer);data->release();return success;
++}
++
+ void tglCSBInitialize(void *streamer,uint32_t flags=0) {
+  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
++ if (tglS0ResyncRequested) {
++  __atomic_store_n(&tglS0Sleep[io.engine].epoch,0U,__ATOMIC_RELEASE);
++  __sync_fetch_and_and(&tglS0AsleepMask,~(1U<<io.engine));
++ }
+  // Called before the first submission, wake reset, or GPU-reset replay. Never
+  // at reset's return: that method can submit GPU work before it returns.
+- engine.streamer=streamer;engine.pointerReg=io.pointerReg;TGLCSB::initialize(engine.state,io);
+- engine.modeAtInit=*reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
++ engine.streamer=streamer;engine.pointerReg=io.pointerReg;
++ if (tglS0ResyncRequested) {
++  engine.hardwareReady=false;
++  io.acquire();
++  uint32_t mode=io.readMode();
++  const auto modePlan=TGLCSB::planMode(mode,engine.modeAtInit);
++  if (!TGLCSB::ensureCSB12Mode(modePlan,io,mode)) {
++   engine.state.error=TGLCSB::Error::Unavailable;
++   return;
++  }
++  TGLCSB::initialize(engine.state,io);
++  if (engine.state.error!=TGLCSB::Error::None) {
++   engine.hardwareReady=false;
++   return;
++  }
++  engine.modeAtInit=mode;
++ } else {
++  TGLCSB::initialize(engine.state,io);
++  engine.modeAtInit=*reinterpret_cast<volatile uint32_t *>(io.bar+io.modeReg);
++ }
+  *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;
+  engine.hardwareReady=true;++engine.resets;
+ }
+@@ -18997,6 +19583,35 @@
+   auto modes=OSSerializer::forTarget(nullptr,tglCSBModeSerialize);
+   if (modes) {root->setProperty("TGLCSBModeAtInit",modes);modes->release();}
+  }
++ tglS0ResyncRequested=ok && checkKernelArgument("-wex-s0-csb-resync");
++ if (tglS0ResyncRequested) {
++  const auto sleepSym="__ZN16IntelAccelerator15systemWillSleepEv";
++  const auto wakeSym="__ZN16IntelAccelerator13systemDidWakeEv";
++  const uint8_t sleepPrologue[] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB,0x48};
++  const uint8_t wakePrologue[] {0x55,0x48,0x89,0xE5,0x53,0x50,0x48,0x89,0xFB,0x31,0xC0};
++  const auto sleepTarget=patcher.solveSymbol<mach_vm_address_t>(index,sleepSym,address,size);
++  const auto wakeTarget=patcher.solveSymbol<mach_vm_address_t>(index,wakeSym,address,size);
++  bool sleepOK=size>0x2897A+sizeof(wakePrologue) &&
++   sleepTarget==address+0x28916 &&
++   wakeTarget==address+0x2897A &&
++   !memcmp(reinterpret_cast<void *>(sleepTarget),sleepPrologue,sizeof(sleepPrologue)) &&
++   !memcmp(reinterpret_cast<void *>(wakeTarget),wakePrologue,sizeof(wakePrologue));
++  patcher.clearError();
++  if (sleepOK) {
++   KernelPatcher::RouteRequest sleepRoutes[] {
++    {sleepSym,tglS0WrapWillSleep,tglS0OrgWillSleep},
++    {wakeSym,tglS0WrapDidWake,tglS0OrgDidWake}
++   };
++   sleepOK=patcher.routeMultiple(index,sleepRoutes,arrsize(sleepRoutes),address,size);
++   patcher.clearError();
++  }
++  tglS0SleepHookRouted=sleepOK;
++  root->setProperty("WEXS0SleepHookRouted",sleepOK);
++  if (sleepOK) {
++   auto trace=OSSerializer::forTarget(nullptr,tglS0WakeTraceSerialize);
++   if (trace) {root->setProperty("WEXS0CSBWakeTrace",trace);trace->release();}
++  }
++ }
+  tglCSB12Enabled=ok;patcher.clearError();return ok;
+ }
+ 
+@@ -19007,6 +19622,11 @@
+   // storage here, but defer forcewake/MMIO until the first submission or the
+   // native wake-reset entry point, where that hardware access is established.
+   TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
++  if (tglS0ResyncRequested) {
++   e.modeAtInit=UINT32_MAX;
++   __atomic_store_n(&tglS0Sleep[io.engine].epoch,0U,__ATOMIC_RELEASE);
++   __sync_fetch_and_and(&tglS0AsleepMask,~(1U<<io.engine));
++  }
+   e.streamer=streamer;e.hardwareReady=false;
+   io.writeTail(TGLCSB::ResetIndex);
+   for (unsigned i=0;i<TGLCSB::Capacity;++i) io.writeEntry(i,TGLCSB::Sentinel);
+@@ -19016,19 +19636,78 @@
+  return ok;
+ }
+ void XE::wrapTGLCSBWake(void *streamer) {
+- // Wake follows the boot order: the native wake then runs startGraphicsEngine
+- // (initModeRegisters, HWS_PGA) before its first submission. Arm CSB12 in
+- // memory now and program the hardware at that first submission, after the RCS
+- // mode/HWS replay, exactly like after start (wrapTGLCSBInit / wrapTGLHostSubmit).
+- // Initializing here sampled GFX_MODE and wrote the CSB pointer before the
+- // engine was reprogrammed (EL-null panic after an s2idle wake).
+- TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
+- e.streamer=streamer;e.hardwareReady=false;
+- io.writeTail(TGLCSB::ResetIndex);
+- for (unsigned i=0;i<TGLCSB::Capacity;++i) io.writeEntry(i,TGLCSB::Sentinel);
+- io.flushEntriesAndTail();e.state.head=TGLCSB::ResetIndex;e.state.error=TGLCSB::Error::None;
+- *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=e.state.head;
+- ++e.resets;
++ const auto defer = [streamer]() {
++  // Wake follows the boot order: the native wake then runs startGraphicsEngine
++  // (initModeRegisters, HWS_PGA) before its first submission. Arm CSB12 in
++  // memory now and program the hardware at that first submission, after the RCS
++  // mode/HWS replay, exactly like after start (wrapTGLCSBInit / wrapTGLHostSubmit).
++  // Initializing here sampled GFX_MODE and wrote the CSB pointer before the
++  // engine was reprogrammed (EL-null panic after an s2idle wake).
++  TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
++  e.streamer=streamer;e.hardwareReady=false;
++  io.writeTail(TGLCSB::ResetIndex);
++  for (unsigned i=0;i<TGLCSB::Capacity;++i) io.writeEntry(i,TGLCSB::Sentinel);
++  io.flushEntriesAndTail();e.state.head=TGLCSB::ResetIndex;e.state.error=TGLCSB::Error::None;
++  *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=e.state.head;
++  ++e.resets;
++ };
++ if (!tglS0ResyncRequested || !tglS0SleepHookRouted) {
++  defer();
++  return;
++ }
++ bool preserve=false,modeReady=false;
++ unsigned engineIdx=0;
++ {
++  TGLCSBIO io(streamer,0);auto &e=tglCSBEngines[io.engine];
++  engineIdx=io.engine;
++  auto &snap=tglS0Sleep[io.engine];
++  const uint32_t epoch=__atomic_load_n(&snap.epoch,__ATOMIC_ACQUIRE);
++  io.acquire();
++  const uint32_t pointer=io.readMMIOPointer();
++  const uint32_t tail=io.readTail();
++  const uint32_t mode=io.readMode();
++  const uint32_t activeBefore=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
++  const uint32_t elStatus=(io.pointerReg>=0x3A0) ? *reinterpret_cast<volatile uint32_t *>(io.bar+io.pointerReg-0x3A0+0x234) : 0U;
++  const auto before=(epoch && snap.streamer==streamer &&
++      e.hardwareReady && e.state.error==TGLCSB::Error::None)
++      ? snap.before : TGLCSB::WakeBaseline {};
++  const bool elMatch=before.valid && ((elStatus&1U)==(snap.elStatus&1U));
++  const uint32_t effectiveActive=(elMatch && before.active<=1) ? before.active : activeBefore;
++  const auto plan=TGLCSB::planWake(before,pointer,tail,mode,e.state.head,effectiveActive,e.modeAtInit);
++  auto action=plan.action;
++  uint32_t modeAfter=mode;
++  modeReady=TGLCSB::ensureCSB12Mode(plan,io,modeAfter);
++  if (!modeReady) {
++   e.state.error=TGLCSB::Error::Unavailable;
++   e.hardwareReady=false;
++  }
++  if (modeReady && action==TGLCSB::WakeAction::Preserve) {
++   for (unsigned j=0;j<4;++j)
++    if (snap.slots[j]!=*reinterpret_cast<uintptr_t *>(io.streamer+0x30+j*8)) {
++     action=TGLCSB::WakeAction::Initialize;break;
++    }
++  }
++  if (modeReady && action==TGLCSB::WakeAction::Preserve) {
++   e.state.head=pointer&0xFU;
++   e.state.error=TGLCSB::Error::None;
++   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=e.state.head;
++   if (before.active<=1 && activeBefore!=before.active)
++    *reinterpret_cast<uint32_t *>(io.streamer+0x50)=before.active;
++   e.modeAtInit=modeAfter;
++   ++e.resets;
++   preserve=true;
++  }
++  const uint32_t data[16] {epoch,snap.before.pointer,snap.before.tail,
++   snap.before.head,snap.before.active,before.valid?1U:0U,
++   pointer,tail,mode,static_cast<uint32_t>(action),modeAfter,
++   activeBefore,e.state.head,snap.elStatus,elStatus,tglS0Dropped[io.engine]};
++  for (unsigned j=0;j<16;++j)
++   __atomic_store_n(&tglS0WakeTrace[io.engine][j],data[j],__ATOMIC_RELAXED);
++  __sync_fetch_and_add(&tglS0WakeCount,1);
++  __atomic_store_n(&snap.epoch,0U,__ATOMIC_RELEASE);
++ }
++ if (modeReady && !preserve) defer();
++ __sync_fetch_and_and(&tglS0AsleepMask,~(1U<<engineIdx));
+ }
+ void XE::wrapTGLCSBReset(void *streamer) {
+  // RCS replay (HWS_PGA, GFX_MODE, ...) must precede CSB12 init, which samples GFX_MODE.
+@@ -19052,12 +19731,18 @@
+  tglResetCSAfter(scope);
+ }
+ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
+- TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
++ TGLCSBIO io(streamer,flags);
++ if (tglS0ResyncRequested && (__atomic_load_n(&tglS0AsleepMask,__ATOMIC_ACQUIRE)&(1U<<io.engine))) {
++  __sync_fetch_and_add(&tglS0Dropped[io.engine],1);
++  return;
++ }
++ auto &engine=tglCSBEngines[io.engine];
+  if (engine.streamer!=streamer ||
+   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)!=engine.state.head)
+   PANIC("igfx","CSB12 native/software head mismatch e=%u",io.engine);
+  auto consume=[&](const TGLCSB::Sample &sample) {
+-  const auto event=TGLCSB::classify(sample.raw);const auto entry=TGLCSB::legacyEntry(event);
++  const auto event=tglS0ResyncRequested ? TGLCSB::classifyS0(sample.raw) : TGLCSB::classify(sample.raw);
++  const auto entry=tglS0ResyncRequested ? TGLCSB::legacyEntryS0(event) : TGLCSB::legacyEntry(event);
+   engine.lastRaw=sample.raw;engine.retries+=sample.retries;
+   engine.fallback+=sample.source==TGLCSB::Source::MMIO;
+   *reinterpret_cast<uint32_t *>(io.streamer+0x1C04)=engine.state.head;
+@@ -19600,6 +20285,72 @@
+  if (tglCorrectCCSAlignment(surface)) __atomic_fetch_add(&tglCCSAlignmentCounts[2],1,__ATOMIC_RELAXED);
+ }
+ 
++bool XE::installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
++    // Keep native enqueue/notify and its no-progress retry allowance.
++    // Qualify the queue, stamp stride and wait-record consumer layouts.
++    const char *schedulerPush="__ZN12IGScheduler54pushEP17IGHardwareContextjjbb";
++    const char *getStamps="__ZNK11IGAccelTask9getStampsEv";
++    const uint8_t pushHead[] {0x55,0x48,0x89,0xE5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xEC,0x28,0x44,0x89,0x4D,0xC8,0x44,0x89,0x45,0xCC,0x89,0x4D,0xD0,0x89,0x55,0xD4,0x48,0x89,0x75,0xC0};
++    const uint8_t queueLayout[] {0x48,0x8B,0x86,0xB8,0x00,0x00,0x00,0x48,0x63,0x40,0x20,0x48,0x89,0x7D,0xB8,0x4C,0x8B,0xBC,0xC7,0xA0,0x0A,0x00,0x00,0x4D,0x8B,0xB7,0x48,0x40,0x00,0x00,0x41,0xFF,0xC6,0x41,0x81,0xE6,0xFF,0x01,0x00,0x00,0xBB,0xA8,0x61,0x00,0x00};
++    const uint8_t nativeSleep[] {0x4C,0x89,0xE7,0x31,0xF6,0xBA,0x64,0x00,0x00,0x00,0xB9,0xE8,0x03,0x00,0x00,0xE8,0x00,0x00,0x00,0x00,0x31,0xFF,0xE8,0x00,0x00,0x00,0x00,0x48,0xFF,0xCB,0x75,0xD4,0xEB,0x7B};
++    const uint8_t nativeNotify[] {0x4D,0x89,0xB7,0x48,0x40,0x00,0x00,0x0F,0xB6,0x73,0x6C,0x48,0x8B,0x7D,0xB8,0xE8,0x8D,0xF1,0xFF,0xFF};
++    const uint8_t waitLayout[] {0x49,0xC1,0xE6,0x05,0x4E,0x8D,0xA4,0x33,0x00,0x14,0x00,0x00};
++    const uint8_t dependencyFlag[] {0x4A,0x8D,0xBC,0x33,0x08,0x14,0x00,0x00,0x8B,0x07,0x0F,0xBA,0xE0,0x10,0x72,0x6A};
++    const uint8_t dependencyConsumer[] {0x48,0x89,0x7C,0x24,0x10,0x4C,0x89,0x54,0x24,0x28,0x48,0x8B,0x43,0x10,0x48,0x8B,0xB0,0x50,0x01,0x00,0x00,0x89,0xCA,0x48,0x8D,0x7C,0x24,0x40,0xE8,0xF0,0xCA,0xFC,0xFF,0x8B,0x44,0x24,0x40,0x42,0x3B,0x84,0x33,0x0C,0x14,0x00,0x00,0x78,0x24};
++    const uint8_t stampStride[] {0x48,0x89,0xD9,0x48,0xC1,0xE1,0x06,0x44,0x8B,0x2C,0x08,0x45,0x39,0xAC,0x9C,0x78,0x14,0x00,0x00};
++    const uint8_t getStampsHead[] {0x55,0x48,0x89,0xE5,0x48,0x8B,0xBF,0x88,0x02,0x00,0x00,0x5D,0xE9,0x07,0x89,0x00,0x00};
++    const uint8_t schedulerOwner[] {0x4C,0x8B,0x7F,0x10,0x49,0x8B,0x87,0x00,0x13,0x00,0x00};
++    const uint8_t streamerOwner[] {0x48,0x8B,0x43,0x10,0xF7,0x80,0x90,0x11,0x00,0x00,0x00,0x80,0x01,0x00};
++    const uint8_t streamerScheduler[] {0x48,0x8B,0x7B,0x20,0x44,0x89,0xEE,0xE8,0x0B,0xBE,0xFF,0xFF};
++    TGLPushImportRead importRead {reinterpret_cast<TGLPushWait::NoFaultCopy>(
++        patcher.solveSymbol(KernelPatcher::KernelID,"_ml_nofault_copy"))};
++    patcher.clearError();
++    bool pushWaitReady=size>0x3CA33 &&
++        patcher.solveSymbol<mach_vm_address_t>(index,schedulerPush,address,size)==address+0x38C52 &&
++        patcher.solveSymbol<mach_vm_address_t>(index,getStamps,address,size)==address+0x8248 &&
++        !memcmp(reinterpret_cast<void *>(address+0x38C52),pushHead,sizeof(pushHead)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x38C75),queueLayout,sizeof(queueLayout)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x38CB5),nativeSleep,16) &&
++        !memcmp(reinterpret_cast<void *>(address+0x38CC9),nativeSleep+20,3) &&
++        !memcmp(reinterpret_cast<void *>(address+0x38CD0),nativeSleep+27,7) &&
++        XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+0x38CC4),5,address+0x38CC4,reinterpret_cast<uintptr_t>(&assert_wait_timeout),importRead) &&
++        XELPCall::importedCall(reinterpret_cast<const uint8_t *>(address+0x38CCB),5,address+0x38CCB,reinterpret_cast<uintptr_t>(&thread_block),importRead) &&
++        !memcmp(reinterpret_cast<void *>(address+0x38D3B),nativeNotify,sizeof(nativeNotify)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x3B5F1),waitLayout,sizeof(waitLayout)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x3B66A),dependencyFlag,sizeof(dependencyFlag)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x3B749),dependencyConsumer,sizeof(dependencyConsumer)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x2ABDB),stampStride,sizeof(stampStride)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x8248),getStampsHead,sizeof(getStampsHead)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x38D8A),schedulerOwner,sizeof(schedulerOwner)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x3C920),streamerOwner,sizeof(streamerOwner)) &&
++        !memcmp(reinterpret_cast<void *>(address+0x3C9E9),streamerScheduler,sizeof(streamerScheduler));
++    patcher.clearError();
++    if(pushWaitReady) {
++        tglPushGetStamps=address+0x8248;
++        KernelPatcher::RouteRequest routes[] {{schedulerPush,wrapTGLSchedulerPush,orgTGLSchedulerPush}};
++        pushWaitReady=patcher.routeMultiple(index,routes,arrsize(routes),address,size);
++    }
++    if(!pushWaitReady)tglPushGetStamps=0;
++    patcher.clearError();
++    IORegistryEntry::getRegistryRoot()->setProperty("TGLSchedulerPushWaitReady",pushWaitReady);
++    return pushWaitReady;
++}
++
++bool XE::wrapTGLSchedulerPush(void *scheduler,void *context,uint32_t start,uint32_t end,bool first,bool last) {
++    struct Ops {
++        TGLPushMemory memory;uintptr_t scheduler,context;
++        bool sample(TGLPushWait::Snapshot &s){return TGLPushWait::capture(memory,scheduler,context,s);}
++        void sleep(){
++            static uint64_t event;
++            assert_wait_timeout(reinterpret_cast<event_t>(&event),THREAD_UNINT,100,1000);
++            thread_block(THREAD_CONTINUE_NULL);
++        }
++    } ops {{callbackXE->tglPushGetStamps},reinterpret_cast<uintptr_t>(scheduler),reinterpret_cast<uintptr_t>(context)};
++    const auto result=TGLPushWait::wait(ops);
++    if(result.decision==TGLPushWait::Decision::NoProgress)return false;
++    return FunctionCast(wrapTGLSchedulerPush,callbackXE->orgTGLSchedulerPush)(scheduler,context,start,end,first,last);
++}
++
+ void XE::wrapTGLBlitDeferredInit(void *context,void *params,const void *rects) {
+  // r310 contrast: preserve the original init commands and separate their
+  // submission, but do so on first actual copy, after context construction.
+--- a/WhateverXe/kern_xe.hpp
++++ b/WhateverXe/kern_xe.hpp
+@@ -901,6 +901,9 @@
+ 	static bool wrapAlderLakeNNativeIRQ(IOService *that);
+ 	mach_vm_address_t orgTGLFastCopy {}, tglSourceCopy {};
+ 	mach_vm_address_t orgTGLBlitDeferredInit {};
++	mach_vm_address_t orgTGLSchedulerPush {}, tglPushGetStamps {};
++	__attribute__((noinline)) bool installTGLSchedulerPush(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size);
++	static bool wrapTGLSchedulerPush(void *scheduler,void *context,uint32_t start,uint32_t end,bool first,bool last);
+ 	static void wrapTGLBlitDeferredInit(void *context,void *params,const void *rects);
+ 	mach_vm_address_t orgTGLSurfaceAux {};
+ 	static void wrapTGLSurfaceAux(void *resource, void *entry, uint32_t *surface, uint32_t intent);
+--- a/WhateverXe/kern_xelp_call_target.hpp
++++ b/WhateverXe/kern_xelp_call_target.hpp
+@@ -31,5 +31,10 @@
+  if(!slot || slot>UINTPTR_MAX-sizeof(target) || !read(slot,&target,sizeof(target)))return 0;
+  return target==expected ? target : 0;
+ }
++// Qualify an imported call after either direct or KC-stub BRANCH binding.
++template<class Read> bool importedCall(const uint8_t *bytes,size_t length,uintptr_t site,uintptr_t expected,Read read) {
++ if(!bytes||length<5||!site||!expected||bytes[0]!=0xE8||site>UINTPTR_MAX-5)return false;
++ return importedTarget(relativeTarget(bytes+1,site+5),expected,read)==expected;
+ }
++}
+ #endif
+--- /dev/null
++++ b/WhateverXe/kern_xelp_video_irq.hpp
+@@ -0,0 +1,92 @@
++// Gen11+ bank1 shares one DATA_VALID latch between VCS and VECS. A valid
++// identity is acknowledged before the next selector, and routed by its own
++// class/instance. Linux v6.12 intel_gt_irq.c defines the latch/bank ordering;
++// event numbers and mask ownership are from the fixed TGL donor.
++#ifndef KERN_XELP_VIDEO_IRQ_HPP
++#define KERN_XELP_VIDEO_IRQ_HPP
++#include <stdint.h>
++namespace XELPVideoIRQ {
++constexpr uint32_t Selector=0x190074,Identity=0x190064,Valid=1U<<31;
++constexpr uint32_t Bank=0x19001c,Owned=5U|(1U<<31);
++constexpr uint32_t bits[3]={1,4,1U<<31};
++constexpr uint32_t masks[3]={0x1900a8,0x1900ac,0x1900d0};
++struct State {
++    uint32_t pending {},saved[3] {},delayMS {1},present {Owned};
++    uint64_t timeouts {},foreign {},unknown {},retries {},resolved {},retired {};
++    uint32_t lastIdentity {},lastSelector {};
++};
++inline int slot(uint32_t identity) {
++    const auto cls=(identity>>16)&7,instance=(identity>>20)&63;
++    return cls==1 && instance==0 ? 0 : cls==1 && instance==2 ? 1 :
++        cls==2 && instance==0 ? 2 : -1;
++}
++inline void dispatch(unsigned n,uint32_t identity,uint64_t &events) {
++    if(identity&1)events|=1ULL<<(3+n);
++    if(identity&0x10)events|=1ULL<<(15+n);
++    if(identity&0x100)events|=1ULL<<(9+n);
++}
++// Caller serializes the shared latch and bank snapshot, not just one engine.
++// Unresolved selectors survive the parent W1C as software obligations. Masking
++// only their low 16 bits prevents a stuck producer from spinning the IRQ line.
++// The fixed donor changes these masks only in class-enable, which starts a new
++// epoch. Requestor enable/disable changes counts, not these mask registers.
++// A timer retry temporarily restores the saved bits before selecting: it can
++// acquire a late identity even if masked engines do not populate the latch.
++template<class IO> void service(IO &io,State &s,uint32_t snapshot,uint64_t &events,bool retry) {
++    const auto old=s.pending;
++    if(retry) {
++        ++s.retries;
++        for(unsigned n=0;n<3;++n)if(old&bits[n])
++            io.write(masks[n],(io.read(masks[n])&0xffff0000U)|s.saved[n]);
++    }
++    uint32_t todo=(snapshot&Owned)|old,completed=0;
++    if(!retry)todo&=~old; // The timer owns quarantined selectors.
++    for(unsigned n=0;n<3;++n) {
++        if(!(todo&bits[n]) || (completed&bits[n]))continue;
++        const auto start=io.now();
++        unsigned reads=0,identities=0;
++        bool matched=false;
++        while(reads<4096 && identities<4) {
++            io.write(Selector,bits[n]);
++            uint32_t identity=0;
++            do {
++                identity=io.read(Identity);++reads;
++            } while(!(identity&Valid) && reads<4096 && io.now()-start<100000);
++            s.lastIdentity=identity;s.lastSelector=bits[n];
++            if(!(identity&Valid)) {++s.timeouts;break;}
++            io.write(Identity,Valid);++identities;
++            int actual=slot(identity);
++            if(actual>=0 && !(s.present&bits[actual]))actual=-1;
++            if(actual>=0) {
++                // A late/stale peer identity still belongs to its actual
++                // consumer. Never reinterpret it as the selected engine.
++                dispatch(actual,identity,events);
++                completed|=bits[actual];
++                if(s.pending&bits[actual]) {
++                    io.write(masks[actual],(io.read(masks[actual])&0xffff0000U)|s.saved[actual]);
++                    s.pending&=~bits[actual];++s.resolved;
++                }
++            } else ++s.unknown;
++            if(actual==int(n)) {matched=true;break;}
++            ++s.foreign;
++            if(io.now()-start>=100000)break;
++        }
++        if(!matched && !(completed&bits[n])) {
++            if(!(s.pending&bits[n]))s.saved[n]=io.read(masks[n])&0xffff;
++            s.pending|=bits[n];
++        }
++    }
++    // Reapply quarantine after peer handling, before the parent bank unlock.
++    for(unsigned n=0;n<3;++n)if(s.pending&bits[n])
++        io.write(masks[n],io.read(masks[n])|0xffffU);
++    // The bank read locks its snapshot. Always release that snapshot, including
++    // faults, AFTER taking responsibility for every unresolved owned selector.
++    io.write(Bank,snapshot);
++    s.delayMS=s.pending ? (retry && s.delayMS<100 ? (s.delayMS<50?s.delayMS*2:100) : s.delayMS) : 1;
++}
++inline void retire(State &s) {
++    for(auto bit:bits)if(s.pending&bit)++s.retired;
++    s.pending=0;s.delayMS=1;
++}
++}
++#endif
+--- a/tests/README.md
++++ b/tests/README.md
+@@ -93,6 +93,47 @@
+ results and limits before aggregate counts, and keep build and hardware claims
+ separate from CPU assertions.
+ 
++
++`tgl_push_wait` executes the production scheduler wrapper and native-layout
++reader through a modeled address space and an independent queue consumer. A
++test-only recorder wraps the real policy call and preserves its arguments and
++result; the production wrapper publishes readiness and carries no live wait trace. The
++fixed TGL donor uses a 512-entry per-stamp queue, 25,000 sleeps of 100 microseconds,
++and native enqueue/reference/notify ownership. Under saturation, forward
++retirement or the same wait head's unfinished dependency may keep making
++progress while that fixed allowance expires. Refresh only for relevant progress;
++retain the full native retry allowance when it stops. Unrelated stamps, a changed
++head/dependency, backward stamps and progress after a dependency target has been
++reached cannot extend the wait. Empty capacity and malformed bindings delegate
++to native; never claim enqueue success without native returning success. The
++fixture covers wrap, ownership changes, native arguments/results, timeout and
++semantic counterexamples. Native getStamps, sleeping and enqueue bodies are
++recording leaves. `tgl_push_wait_native` requires `--accelerator`, runs the
++production registration against a pinned image, and checks all guarded queue,
++retry, stamp-stride and dependency-consumer bytes, symbol failures and both
++partial-route outcomes. The two external call operands are BRANCH relocations:
++replay KXLD's signed displacements before registration and vary image and KPI
++placement. A kernel collection can bind through a single RIP-relative import
++stub and slot outside the kext. Confirm the opcode, the complete bounded reads,
++and the final Mach KPI callee. Unresolved operands, changed instructions,
++wrong destinations, cycles and inaccessible stub or slot memory fail.
++Kernel locking, hardware retirement and physical display
++behavior require live validation. The reproduction ordering and progress-based
++backpressure were reported by gupaixao in
++[issue #139](https://github.com/b00t0x/WhateverXe/issues/139).
++
++The video IRQ replay additionally accepts the pinned Graphics 0.4.6 Tahoe
++accelerator after checking its full digest, symbols, and text/event-table
++range against the Big Sur reference. This changes test inputs only. Both
++replays model timer scheduling and register behavior. Kernel callback timing,
++controller-specific interrupt routing and sleep/wake require separate validation.
++
++`xelp_forcewake_irq_046_native` runs the same ForceWake reentry fixture
++on the Graphics v0.4.6 Big Sur or Tahoe binary. It uses a separate input
++contract (pinned file, two code ranges and three symbols). The original
++`xelp_forcewake_irq_native` inputs remain unchanged. These CPU runs cover
++modeled interrupt deferral and reference counts, not physical wake timing.
++
+ ## Selecting and requiring checks
+ 
+ ```sh
+@@ -140,6 +181,7 @@
+ 
+ | Check | Expectation and source | Boundary and exclusions |
+ | --- | --- | --- |
++| `xelp_video_irq_native` | Gen11+ shared bank1 DATA_VALID/W1C and locked bank snapshot (Linux v6.12 `intel_gt_irq.c`); fixed TGL donor event tables and class-enable mask writes | Installs the production parent bank owner, executes the exact native `processInterrupts` and `serviceInterrupts`, and runs the production timer/lifecycle wrappers on boundary models. Checks VCS masks 1/4/5, VECS and bank0 peers, delayed/stalled/foreign identities, late peer dispatch, native fuse-driven enumeration rejecting an absent foreign consumer, bounded quarantine/retry, mask restoration, delivery across disable/re-enable on both the permanently attached private timer and the thread call used if attachment fails, a retry crossing stop during forcewake, late bank0/bank1 IRQs during disable, and native class enable when neither retry source can be prepared. Semantic mutants detect lost obligations, wrong or absent consumers, missing ACK, an unmasked storm, lost retry delivery, lost fallback scheduling, retry/IRQ admission after stop, and acquisition of the native accelerator gate during lifecycle. The latter is forbidden by the native stop/GART-collector lock order; retry uses a private WEX loop or a serialized kernel thread call. Lilu byte routing, electrical IRQ/mask behavior, workloop scheduling and GPU waiter/recovery results require hardware qualification; no completion is inferred from a timeout. |
+ | `compat_exports.py` | Fixed `c004fc1a` donor imports, native DSB caller/field producers, mapped-memory extent, contiguous Gen12 PTE address encoding, DSB manager dispatch and zero-success return | Compiles the complete Compat translation unit with kernel/IOKit boundary mocks, retaining export asm names. Executes MMIO, DSB allocation/zeroing/PTE installation/publication, failure/retry, clock and lifecycle. Hardware DMA, the system mapper and actual DSB queue execution are outside this check |
+ | Graphics activation (`compat_exports.py`, `host_publication.py`) | Either component alone must preserve firmware graphics; native drivers may start only with an active, compatible WEX plugin. Activation ABI 1 is a runtime registry token, independent of EFI/AuxKC linking | Executes the actual accepted pluginStart body, token publisher and complete Compat start consumer. Missing, malformed and incompatible tokens reject start. The early callback may copy read-only firmware facts after PCI publication; it must not initialize/configure the GPU. Actual host dispatch ignores unrelated notifications until a Graphics image arrives, then initializes once. Lilu's shouldLoad decision, OSKext dependency failure propagation, AuxKC construction and GOP scanout require separate loader/hardware validation |
+ | `firmware_readout.py`, `firmware_panel_identity.cpp` | Intel OpRegion mailbox 5 and Linux v6.12 `intel_bios.c` BDB 41/42 PNP identity: exact-date match precedes an undated match; no blind profile-zero fallback. Identical child records have the same ownership; conflicting records do not | Actual early acquisition, inline/external VBT, owner cache, wiring, PPS delay and PWM consumers. Explicit indices and LFP2 are retained. Equivalent consumed facts remain usable without claiming an index; divergent candidates, malformed pointers/EDID and conflicting children cannot supply panel routing. Mapping and MMIO are modeled. Snapshot loss, foreign ownership and disconnected EDID mutations fail. Physical mailbox availability and output remain hardware boundaries |
+@@ -258,3 +300,28 @@
+ the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
+ protect Display12 backend selection and installation dispatch; their combination
+ is not a full kernel startup replay.
++
++## Optional eDP hibernation handling
++
++Require display13_resume_park, display13_shared_restore, display13_irq_rearm and boot_arguments. The park model from jkbuha/WhateverXe-contrib checks write ordering, refusal and failures. The shared restore test invokes the actual wrapper and MMIO adapter with simulated scanout and clock transitions, with and without the flag, unknown CMTG, active PSR, and timeout. It checks the engine admission, CTL2 and GGTT. These CPU tests model the power bridge and cannot demonstrate physical link recovery.
++
++### Experimental S4 DSC transition
++Require display13_shared_restore, display13_resume_park, display13_edp_keep_route,
++display13_edp_keep_route_native, display13_edp_dsc, display13_aux and boot_arguments.
++The first models the root-domain hibernation state at successful park. The route
++test supplies that generation to the real modeset decision and checks the
++single-pipe VDSC and DPCD transition, rejection, reentry and compensation.
++It models the MMIO store, AUX transport and link state. The native job checks
++the binary interface, without executing Apple code. Real power sequencing,
++physical panel response and successful wake require hardware tests.
++
++### S4 shared-state loss with a powered display well
++Require display13_shared_restore, display13_power_dispatch, display13_dbuf,
++display13_power, display13_power_bridge, display13_resume_park and boot_arguments
++in addition to the S4 DSC tests. The shared fixture extracts the actual
++power method, framebuffer preparation and engine entry. A synthetic retained
++well has stale firmware DDB and a reset GGTT selector. Test park before
++GGTT write, DBUF resumeProof, repeated entry, second loss, missing S4
++state, conflicts and retry. The power provider, workloop, native object
++and clock enable are modeled. Real callbacks and hardware timing require
++device testing.
+--- a/tests/accelerator_resources.py
++++ b/tests/accelerator_resources.py
+@@ -23,7 +23,7 @@
+ # other installers; their producers are outside this resource/probe test.
+ prerequisites = """adlnObserved auxAlignOK blitInitOK ccsPSReady ccsReady
+ completionCacheOK contextCacheOK copyOK cpsOK dmaWriteOK ffModeOK flushOK
+-ggttOK gucOK hangOK hizReady hostOK iosCCSOK observed ok recoveryOK scratchOK
++ggttOK gucOK hangOK hizReady pushWaitReady hostOK iosCCSOK observed ok recoveryOK scratchOK
+ semaphoreTLBOK skuReady surfaceABIReady tglMMIOUCReady tlbPreparserOK urbReady""".split()
+ code=r'''
+ #include "kern_xelp_gt_resources.hpp"
+--- a/tests/display13_edp_keep_route.py
++++ b/tests/display13_edp_keep_route.py
+@@ -25,11 +25,12 @@
+  uint32_t read(uint32_t r){auto i=map->regs.find(r);return i==map->regs.end()?0:i->second;}
+ };
+ '''
++bootio+='struct Display13S4SourceIO {static void clear(Map *map){assert(locked);map->write(0x78004,0);}};\n'
+ base=base.replace('// NATIVE_OBJECTS',objects).replace('// BINDING',binding).replace('// FUNCTIONS',bootio+keep+'\n'+functions)
+ base=base.replace('bool adlnWriterMappingBound()','void adlnFault(bool &fault,unsigned){fault=true;}\nbool adlnWriterMappingBound()')
+-base='#include "kern_alderlake_n.hpp"\n#include <cstdio>\n'+base
++base='#include "kern_display13_fb_irq.hpp"\n#include "kern_display13_s4_dsc.hpp"\n#include "kern_alderlake_n.hpp"\n#include <cstdio>\n'+base
+ assert base.count(' Map *map=nullptr;')==1
+-base=base.replace(' Map *map=nullptr;',' Map *map=nullptr;bool bootPanel=false;AlderLakeN::DisplayReadout displayScratch;')
++base=base.replace(' Map *map=nullptr;',' Map *map=nullptr;uint32_t restoreEpoch=0,s4DscEpoch=0,s4DscReadback=0;bool restorePending=false,engineEnabled=false; Display13Transcoder::Bindings transcoders;bool bootPanel=false;AlderLakeN::DisplayReadout displayScratch;')
+ header=(r/'WhateverXe/kern_xe.hpp').read_text()
+ extra=header[header.index(' bool display13FBAUXHooksReady'):header.index(' mach_vm_address_t orgDisplay13TrainingPattern')]
+ extra=extra.replace(' bool processDisplay13FramebufferAUX(KernelPatcher &,size_t,mach_vm_address_t,size_t);','').replace('mach_vm_address_t','uintptr_t')
+--- a/tests/display13_edp_keep_route_fixture.cpp
++++ b/tests/display13_edp_keep_route_fixture.cpp
+@@ -67,7 +67,7 @@
+  const std::pair<uint32_t,uint32_t> regs[]={{0x60400,0x8A010102},{0x60540,0x80040300},{0x64000,0x80000002},
+   {0x46140,0x10000000},{0x60030,0x7E5D159E},{0x60034,0x800000},{0x60040,0x7C1CD},{0x60044,0x80000},
+   {0x60000,t[0]},{0x60004,t[1]},{0x60008,t[2]},{0x6000C,t[3]},{0x60010,t[4]},{0x60014,t[5]},
+-  {0x6001C,0x077F04AF},{0x70008,0xC0000000}};
++  {0x6001C,((m.ha-1)<<16)|(m.va-1)},{0x70008,0xC0000000}};
+  for(const auto &r:regs)map.regs[r.first]=r.second;
+ }
+ void keepParams(uint8_t *p,const KeepMode &m,uint32_t lanes=2,uint32_t bpc=0) {
+@@ -156,10 +156,87 @@
+  assert(!IORegistryEntry::getRegistryRoot()->data.count("WEXEDPKeep") && testSyslog().empty());
+  printf("PASS Display13 eDP keep off: the donor's caps and mode-set decision unchanged\n");
+ }
++// Simulated firmware-parked eDP SST and exact HBR CRTC plan. Native calls
++// and hardware completion are modeled. Reuse the production mode wrapper.
++unsigned dscWrites=0,reads160=0,scenario=0;
++unsigned probeRead(void *p,uint32_t addr,void *data,uint32_t len){
++ if(addr==0x160) {
++  assert(!locked && len==1);++reads160;
++  if(scenario==3 || (scenario==10 && reads160==2))return 1;
++ }
++ return sinkRead(p,addr,data,len);
++}
++unsigned probeWrite(void *,uint32_t addr,void *data,uint32_t len) {
++ assert(!locked && addr==0x160 && len==1);++dscWrites;
++ sink.dpcd[addr]=*static_cast<uint8_t*>(data);
++ if(scenario==8 && dscWrites==1)return 1;
++ return 0;
++}
++void s4Scenarios() {
++ AlderLakeN::admitDSCPanel=true;
++ for(scenario=0;scenario<18;++scenario) {
++  Fixture f(0,0,0);Map map;edpSetup(f,map);auto &c=display13FBPower;
++  state.orgDisplay13RegsNeedUpdate=reinterpret_cast<uintptr_t>(nativeRegs);regsResult=true;
++  state.orgDisplay13ReadAUX=reinterpret_cast<uintptr_t>(probeRead);
++  state.orgDisplay13WriteAUX=reinterpret_cast<uintptr_t>(probeWrite);
++  c.bootPanel=true;c.bridge.bootPort=0;c.bridge.bootPath=reinterpret_cast<uintptr_t>(f.path);c.bridge.bootAdopted=true;
++  c.engineEnabled=true;c.restoreEpoch=c.s4DscEpoch=7;
++  const KeepMode m={1920,184,16,16,1080,36,3,14};
++  firmwareLink(map,m);map.regs[0x70008]=0;map.regs[0x60400]=0x102;
++  map.regs[0x60404]=8;map.regs[0x60540]=0;map.regs[0x64000]=0x82;map.regs[0x46140]=0;
++  map.regs[0x78000]=0;map.regs[0x78004]=0x80000000;
++  map.regs[0x45404]|=3;
++  put(f.path,0x3644,1U);
++  uint8_t params[0x100];keepParams(params,m);
++  put(params,4,0x8a000102U);put(params,0x38,0x42d82U);put(params,0x3c,0x80000U);
++  put(params,0x40,0x7e644444U);put(params,0x44,0x800000U);
++  sink.dpcd[0x160]=1;dscWrites=reads160=0;
++  auto &data=IORegistryEntry::getRegistryRoot()->data;data.erase("WEXS4DSC");
++  switch(scenario){
++   case 1:c.s4DscEpoch=0;break;
++   case 2:++c.restoreEpoch;break;
++   case 4:map.drop=0x78004;break;
++   case 5:put(params,0x40,0x7e37b425U);break;
++   case 6:map.regs[0x78004]|=0x8000;break;
++   case 7:sink.dpcd[0x160]=0;break;
++   case 9:map.regs[0x70180]=0x80000000;break;
++   case 11:sink.dpcd[0x160]=3;break;
++   case 12:map.regs[0x78004]=0;sink.dpcd[0x160]=0;break;
++   case 13:map.regs[0x78000]=0x40000000;break;
++   case 14:c.restorePending=true;break;
++   case 15:map.regs[0x45404]&=~0x400U;break;
++   case 16:map.regs[0x45404]|=0x1004;map.regs[0x71008]=0xc0000000;break;
++   case 17:map.regs[0x64000]=0x80000002;break;
++  }
++  const auto prior=map.regs[0x78004];const auto original=sink.dpcd[0x160];
++  auto run=[&](){assert(XE::wrapDisplay13RegsNeedUpdate(f.ctl,f.fb,f.path,params,nullptr,nullptr));assert(!locked);};
++  const size_t base=map.writes.size();run();
++  const auto count=reads160;run();assert(count==reads160);
++  if(scenario==0||scenario==7){
++   assert(dscWrites==original && !sink.dpcd[0x160] && !map.regs[0x78004]);
++   assert(map.writes.size()==base+1 && map.writes.back()==0x78004);
++  }else{
++   assert(original==sink.dpcd[0x160] && prior==map.regs[0x78004]);
++   assert(dscWrites==((scenario==4||scenario==8||scenario==10)?2U:0U));
++   assert(map.writes.size()==base+(scenario==4));
++  }
++  if(scenario==1||scenario==2||scenario==14){assert(!data.count("WEXS4DSC"));continue;}
++  assert(data.count("WEXS4DSC") && data["WEXS4DSC"].size()==52);
++  uint32_t d[13];memcpy(d,data["WEXS4DSC"].data(),sizeof(d));
++  if(scenario==15)assert((d[12]&Display13EDPKeep::Readout) && reads160==0); // unpowered bank excluded by boot reader
++  const unsigned expected[]={9,0,0,3,6,1,4,9,5,2,5,4,8,2,0,1,2,2};
++  if(d[2]!=expected[scenario])fprintf(stderr,"case %u status=%u reasons=%x\n",scenario,d[2],d[12]);
++  assert(d[1]==7 && d[2]==expected[scenario]);
++  if(d[2]==9 || d[2]==8)assert(c.s4DscReadback==7 && d[5]==0 && d[6]==0);
++  if(scenario==4||scenario==8||scenario==10)assert(d[7]==2);
++ }
++ puts("PASS S4 through actual keep wrapper, one-shot and failure paths");
++}
++
+ int main(int argc,char **argv){
+  for(int i=1;i<argc;++i)testKernelArguments().insert(argv[i]);
+  const bool keep=testKernelArguments().count("-wex-edp-keep")!=0;
+  capsScenarios(keep);
+- if(keep)keepScenarios();else offScenario();
++ if(keep){keepScenarios();s4Scenarios();}else offScenario();
+  return 0;
+ }
+--- a/tests/display13_edp_keep_stubs.hpp
++++ b/tests/display13_edp_keep_stubs.hpp
+@@ -11,6 +11,12 @@
+ #include <string>
+ #include <vector>
+ #include "kern_display13_edp_keep.hpp"
++#include "kern_display13_edp_link.hpp"
++// The HP link-training code uses kernel delays. Model waits in userspace.
++// These synthetic AUX tests have no hardware timing guarantees.
++#include <unistd.h>
++inline void IODelay(unsigned us){usleep(us);}
++inline void IOSleep(unsigned ms){usleep(1000U*ms);}
+ inline std::set<std::string> &testKernelArguments() {static std::set<std::string> a;return a;}
+ inline bool checkKernelArgument(const char *name) {return testKernelArguments().count(name)!=0;}
+ struct TestRegistryRoot {
+--- /dev/null
++++ b/tests/display13_resume_park.cpp
+@@ -0,0 +1,117 @@
++// Ported from jkbuha/WhateverXe-contrib, contrib/xps-mobile-xelp (WhateverXe #125).
++#include "kern_display13_resume_park.hpp"
++#include "kern_display13_fb_irq.hpp"
++#include <cassert>
++#include <map>
++#include <algorithm>
++#include <vector>
++#include <set>
++// Register model: status bits follow their enables after a write; the frame
++// counter advances on every read.
++struct IO {
++    std::map<uint32_t,uint32_t> r;std::vector<uint32_t> order;std::set<uint32_t> deny;uint32_t frames=100;bool stuckPipe=false;
++    uint32_t read(uint32_t reg) {
++        if(reg==0x70040)return frames++;
++        auto it=r.find(reg);return it==r.end()?0:it->second;
++    }
++    bool write(uint32_t reg,uint32_t v) {
++        if(deny.count(reg))return false;
++        order.push_back(reg);
++        if(reg==0x70008 && !stuckPipe)v=(v&0x80000000U)?(v|0x40000000U):(v&~0x40000000U);
++        if(reg>=0x64000 && reg<=0x64200)v=(v&0x80000000U)?(v&~0x80U):(v|0x80U);
++        r[reg]=v;return true;
++    }
++    void delay(){}
++};
++static IO live(uint32_t port=0) {
++    IO io;auto &r=io.r;
++    r[0x45404]=0xFFF;r[0x70008]=0xC0000000U;r[0x60400]=0x80000000U|((port+1)<<27)|(2U<<24)|(3U<<1);
++    r[0x64000+0x100*port]=0x80000008U;r[0x46140]=(port+1)<<28;r[0x60540]=0x80000000U;
++    r[0x70180]=0x84000000U;r[0x7019C]=0x00100000;r[0x68180]=0x80000000U;r[0x7027C]=0x01FF0000;r[0x7037C]=5;r[0x7017C]=7;
++    return io;
++}
++int main() {
++    using namespace Display13ResumePark;
++    // The DSB qualification uses the driver's own register definition.
++    static_assert(Display13FBIRQ::DSBControl(0,0)==0x70B08 && Display13FBIRQ::DSBControl(0,2)==0x70D08,"DSB");
++    const Display13Transcoder::Bindings edp {};
++    auto io=live();
++    auto res=park(io,edp,1);
++    assert(res.status==Status::Complete && res.stage==9 && res.port==0 && res.chicken==0);
++    // Linux order: plane, pipe, scaler, transcoder function, DP transport/buffer, clock, DDB.
++    const std::vector<uint32_t> want {0x70180,0x7019C,0x70008,0x68180,0x68170,0x68174,0x60404,0x60400,0x64000,0x60540,0x46140,0x7027C,0x7037C,0x7017C};
++    assert(io.order==want && res.writes==want.size());
++    assert(!(io.r[0x70180]&Enable) && !(io.r[0x70008]&0xC0000000U) && !(io.r[0x60400]&Enable) &&
++           ((io.r[0x60400]>>27)&15)==0 && !(io.r[0x64000]&Enable) && (io.r[0x64000]&0x80) && !(io.r[0x46140]>>28) &&
++           !io.r[0x7027C] && !io.r[0x68180] && io.r[0x7019C]==0x00100000);
++    // Non-panel ports, DSI bindings and other topologies refuse without writes.
++    auto refuse=[&](IO x,uint32_t panel,const Display13Transcoder::Bindings &b=Display13Transcoder::Bindings{}) {
++        const auto copy=x.r;auto r=park(x,b,panel);
++        assert(r.status==Status::Topology && !r.writes && x.order.empty() && x.r==copy);
++    };
++    refuse(live(),0);                 // DDI A is not an eDP port on this board
++    refuse(live(1),1);                // active DDI B, only A is eDP
++    Display13Transcoder::Bindings dsi;dsi.dsi0Pipe=0;refuse(live(),1,dsi);
++    {auto x=live();x.r[0x71008]=0xC0000000U;refuse(x,1);}          // second pipe running
++    {auto x=live();x.r[0x61400]=0x80000000U;refuse(x,1);}          // second transcoder enabled
++    {auto x=live();x.r[0x60400]&=~(7U<<24);refuse(x,1);}          // HDMI, not DP SST
++    {auto x=live();x.r[0x60400]=(x.r[0x60400]&~(7U<<24))|(3U<<24);refuse(x,1);} // MST
++    {auto x=live();x.r[0x70280]=0x80000000U;refuse(x,1);}          // second plane
++    {auto x=live();x.r[0x70080]=0x27;refuse(x,1);}                 // cursor
++    {auto x=live();x.r[0x70B08]=1;refuse(x,1);}                    // DSB
++    // Sleep mode (-wex-edp-blank system sleep of a kept boot panel): a cursor
++    // that is on is turned off first; a plane already blanked by display sleep
++    // is accepted; everything else qualifies exactly as the resume park.
++    {auto x=live();x.r[0x70080]=0x04000027U;x.r[0x70084]=0x01230000U;auto r=park(x,edp,1,true);
++     assert(r.status==Status::Complete && r.stage==9 && !(x.r[0x70080]&63) && x.r[0x70084]==0x01230000U);
++     assert(x.order.size()>=4 && x.order[0]==0x70080 && x.order[1]==0x70084 && x.order[2]==0x70180 && x.order[3]==0x7019C);
++     assert(!(x.r[0x70008]&0xC0000000U) && !(x.r[0x60400]&Enable) && !(x.r[0x64000]&Enable));}
++    {auto x=live();x.r[0x70180]=0x04000000U;auto r=park(x,edp,1,true);       // display-sleep blanked plane
++     assert(r.status==Status::Complete && x.order[0]==0x70180 && !(x.r[0x70008]&0xC0000000U));}
++    {auto x=live();x.r[0x70180]=0x04000000U;refuse(x,1);}          // resume park still needs the firmware plane
++    {auto x=live();x.r[0x70280]=0x80000000U;const auto copy=x.r;auto r=park(x,edp,1,true);
++     assert(r.status==Status::Topology && !r.writes && x.r==copy);}  // sleep mode: second plane still refused
++    {auto x=live();x.r[0x46140]=3U<<28;refuse(x,1);}               // clock from another DDI
++    {auto x=live();x.r[0x70008]=0;refuse(x,1);}                    // nothing scanning out
++    {auto x=live();x.r[0x64000]=0x80U;refuse(x,1);}                // buffer already off
++    {auto x=live();x.r[0x70008]=UINT32_MAX;refuse(x,1);}           // unreadable
++    // Stage 8 is a read-only witness: the park never writes CHICKEN_MISC_2.
++    {auto x=live();x.r[0x42084]=0x5;auto r=park(x,edp,1);
++     assert(r.status==Status::Complete && r.chicken==0x5 && x.r[0x42084]==0x5 && x.order.back()==0x7017C);}
++    {auto x=live();x.r[0x42084]=UINT32_MAX;auto r=park(x,edp,1);assert(r.status==Status::Readback && r.stage==8);}
++    // Shared resume GGTT restore (with or without a park): set once, other bits kept.
++    {IO x;x.r[0x42084]=0x5;uint32_t b=0,a=0;
++     auto rd=[&](uint32_t g){return x.read(g);};auto wr=[&](uint32_t g,uint32_t v){x.write(g,v);};
++     assert(restoreGGTTMode(rd,wr,b,a) && b==0x5 && a==(GGTTMode|0x5) && x.order==std::vector<uint32_t>{0x42084});
++     assert(restoreGGTTMode(rd,wr,b,a) && b==(GGTTMode|0x5) && x.order.size()==1);}   // already set: no write
++    {IO x;x.r[0x42084]=UINT32_MAX;uint32_t b=0,a=0;
++     assert(!restoreGGTTMode([&](uint32_t g){return x.read(g);},[&](uint32_t g,uint32_t v){x.write(g,v);},b,a) && x.order.empty());}
++    {IO x;x.deny.insert(0x42084);uint32_t b=0,a=0;   // write did not land: readback reports failure
++     assert(!restoreGGTTMode([&](uint32_t g){return x.read(g);},[&](uint32_t g,uint32_t v){x.write(g,v);},b,a) && a==0);}
++    // PSR or PSR2 enabled (or unreadable) on transcoder A: refuse without writes.
++    {auto x=live();x.r[0x60800]=0x80100001U;refuse(x,1);}
++    {auto x=live();x.r[0x60900]=0x80004811U;refuse(x,1);}
++    {auto x=live();x.r[0x60800]=UINT32_MAX;refuse(x,1);}
++    {auto x=live();x.r[0x60900]=UINT32_MAX;refuse(x,1);}
++    // The firmware values seen on the XPS 13 Plus 9320 (PSR configured, not enabled) still park.
++    {auto x=live();x.r[0x60800]=0x00100001U;x.r[0x60900]=0x00004811U;assert(park(x,edp,1).status==Status::Complete);}
++    // A register outside the IO allowlist stops the park at its stage, counting only real writes.
++    {auto x=live();x.deny.insert(0x60400);auto r=park(x,edp,1);
++     assert(r.status==Status::Denied && r.stage==4 && r.lastReg==0x60400 && r.writes==x.order.size() && r.writes==7 &&
++            std::find(x.order.begin(),x.order.end(),0x64000)==x.order.end());}
++    {auto x=live();x.deny.insert(0x7019C);auto r=park(x,edp,1);
++     assert(r.status==Status::Denied && r.stage==1 && r.writes==1);}
++    // CMTG secondary (firmware eDP A): CTL2 is preserved, nothing else changes.
++    {auto x=live();x.r[0x60404]=8;x.r[0x6FA88]=0x80800000U;auto r=park(x,edp,1);
++     assert(r.status==Status::Complete && r.cmtgSecondary && x.r[0x60404]==8);
++     std::vector<uint32_t> w2=want;w2.erase(std::find(w2.begin(),w2.end(),0x60404));assert(x.order==w2);}
++    // CTL2 set without a running CMTG, or any other CTL2 use: refuse, no writes.
++    {auto x=live();x.r[0x60404]=8;refuse(x,1);}
++    {auto x=live();x.r[0x60404]=0x10;x.r[0x6FA88]=0x80800000U;refuse(x,1);}
++    // A pipe that never reports off stops at stage 2 with the timeout witness.
++    {auto x=live();x.stuckPipe=true;auto r=park(x,edp,1);
++     assert(r.status==Status::Timeout && r.stage==2 && r.lastReg==0x70008);}
++    // A shared power change mid-transaction is reported as peer drift.
++    {struct Drift:IO{unsigned n=0;uint32_t read(uint32_t reg){if(reg==0x45404 && ++n>2)return 0;return IO::read(reg);}};
++     Drift x;static_cast<IO &>(x)=live();auto r=park(x,edp,1);assert(r.status==Status::PeerChanged && r.stage==1);}
++}
+--- a/tests/display13_shared_restore.py
++++ b/tests/display13_shared_restore.py
+@@ -10,34 +10,71 @@
+ r=Path(__file__).resolve().parents[1];s=(r/'WhateverXe/kern_xe.cpp').read_text()
+ method=re.search(r'bool XE::restoreDisplay13ResourcesLocked\(.*?\n\}',s,re.S)[0]
+ method=method.replace('Display13Power::restore(', 'modelRestore(').replace('Display13Power::publishObject(', 'modelPublish(')
++adapter=re.search(r'struct Display13FBResumeParkIO :.*?\n\};',s,re.S)[0]
++def extract(sig):
++ return re.search(re.escape(sig)+r'.*?\n\}',s,re.S)[0]
++method=extract('static bool display13S4SharedCandidate(')+'\n'+method+'\n'+extract('bool XE::prepareDisplay13Wake(')+'\n'+extract('void XE::wrapAlderLakeNEngineEnable(')
+ code=r'''
+ #include "kern_display13_fb_memory.hpp"
+ #include "kern_display13_fb_irq.hpp"
++#include "kern_display13_resume_park.hpp"
++#include <cstring>
+ #include "kern_display13_dbuf.hpp"
+ #include <cassert>
+ #include <vector>
+ #include <cstdio>
+ #include <new>
++#include "kern_display13_tc.hpp"
++#include "kern_tgl_fb_binding.hpp"
++bool sharedFlag=false,verifyDDB=false,locked=false;
++void IOLockLock(void*){assert(!locked);locked=true;}
++void IOLockUnlock(void*){assert(locked);locked=false;}
+ struct IOWorkLoop {};
+ struct Map {std::vector<uint32_t> regs=std::vector<uint32_t>(0x400000);uintptr_t getVirtualAddress(){return reinterpret_cast<uintptr_t>(regs.data());}};
++using IOMemoryMap=Map;
++bool flag=false,stuck=false;
++unsigned parkStatus=99,parkStage=99;
++unsigned hstate=0;bool dscFlag=false;
++struct IOService { alignas(8) uint8_t bytes[0x4b90]{}; IOService *getMetaClass(){return this;} unsigned getClassSize(){return sizeof(bytes);} static void *getPMRootDomain(){return &hstate;} };
++namespace WIOKit {bool getOSDataValue(void *,const char *key,uint32_t &out){assert(!strcmp(key,"IOHibernateState"));out=hstate;return hstate!=99;}}
++bool checkKernelArgument(const char *arg){
++ if(!strcmp(arg,"-wex-s4-shared"))return sharedFlag;
++ if(!strcmp(arg,"-wex-s4-dsc"))return dscFlag;
++ assert(!strcmp(arg,"-wex-resume-park"));return flag;
++}
++void IODelay(unsigned) {}
+ bool reject=false;unsigned enables=0;
+ struct Display13FBBootIO {
+  Map *map;bool readable(uint32_t r){return r<0x1000000;}
+- uint32_t read(uint32_t r){return reject && r==0x42084 ? map->regs[r/4]&~(1U<<30):map->regs[r/4];}
++ uint32_t read(uint32_t r){auto &v=map->regs[r/4];
++   if(r==0x70040)return ++v;
++   if(r==0x70008 && v==0x40000000 && !stuck)v=0;
++   if(r==0x64000 && v==2)v|=0x80;
++   return reject && r==0x42084 ? map->regs[r/4]&~(1U<<30):map->regs[r/4];}
+ };
++ADAPTER
+ struct Context {
++ void *lock=nullptr;bool bootPanel=false,s4SharedRetry=false;uint32_t firstFaultLine=0;
++ struct {void *memoryFramebuffer=nullptr;struct {struct {TGLFBBinding::Status status{};unsigned ddi=0;}binding;} powerPath;}pipe[3];
+  void *power=nullptr,*controller=nullptr;IOWorkLoop *workLoop=nullptr;Map *map=nullptr;
+  Display13Power::NativeBridge bridge;Display13Transcoder::Bindings transcoders;
+  bool clockFaulted=false,restorePending=false,engineEnabled=false,clockStopped=true;
+- uint32_t restoreEpoch=0,resumeClockHz=0;
+- struct {unsigned restorePending=0,selected=1,mbus=0x3,owned=0;}dbuf;
+- struct Mode {void notePowerLoss(){}}tcMode[4];bool tcSignalReady[4]{};unsigned tcDPLink[4]{};
++ uint32_t s4DscEpoch=0,s4DscReadback=0,restoreEpoch=0,resumeClockHz=0;
++ struct : Display13DBUF::State {
++  inline void defaults(){selected=1;mbus=3;}
++ }dbuf;
++ Context(){dbuf.defaults();}
++ struct Mode {bool restorePending=false;void notePowerLoss(){}}tcMode[4];bool tcSignalReady[4]{};unsigned tcDPLink[4]{};
+  struct {unsigned nativeHz(){return 192000000;}}clock;
+ }display13FBPower;
+ struct {void *lock=nullptr;bool powerLost=false,rearmPending=false;}display13FBIRQ;
+ unsigned IOSimpleLockLockDisableInterrupt(void*){return 0;}void IOSimpleLockUnlockEnableInterrupt(void*,unsigned){}
+ struct IORegistryEntry {static IORegistryEntry *getRegistryRoot(){static IORegistryEntry r;return &r;}
+- template<class...T>void setProperty(T...){} };
++ void setProperty(const char *name,const void *val,size_t len) {
++ if(!strcmp(name,"WEXResumeFirmwarePark")){
++  assert(len==64); auto p=static_cast<const uint32_t*>(val);parkStatus=p[1];parkStage=p[2];
++ }
++} };
+ void display13FBPowerRecord(uint64_t*,unsigned,bool,const Display13Power::Result&){}
+ void adlnPublishPowerRecord(const char*,uint64_t*){}
+ template<class F>Display13Power::Result modelRestore(Display13FBBootIO&,Display13Power::State &state,bool,F) {
+@@ -46,10 +83,26 @@
+ bool modelPublish(Display13Power::NativeBridge&,void*,unsigned,void*,unsigned){return true;}
+ using mach_vm_address_t=uintptr_t;
+ struct XE {
++ struct {unsigned panel=1;}adlnOutputWiring;
+  bool display13FBLifecycleHooksReady=true;uintptr_t adlnWorkLoopInGate=0,adlnWorkLoopTryClose=0,adlnWorkLoopOpen=0;
+  bool restoreDisplay13ResourcesLocked(void*,bool);
++ bool prepareDisplay13Wake(IOService*);
++ bool restoreDisplay13Ports(IOService*,unsigned){assert(false);return false;}
++ void wrapAlderLakeNEngineEnable(void*);
+  bool enableDisplay13EngineLocked(void*) {
+-  ++enables;auto &c=display13FBPower;assert(c.map->regs[0x42084/4]&(1U<<30));
++  ++enables;auto &c=display13FBPower;
++  if(!verifyDDB && c.restoreEpoch==4 && !c.restorePending)return true;
++  assert(c.map->regs[0x42084/4]&(1U<<30));
++  if(verifyDDB){
++   assert(c.restorePending && c.dbuf.restorePending==1 && c.map->regs[0x7027c/4]==0);
++   struct DDBIO : Display13FBBootIO {
++    void write(uint32_t r,uint32_t val){
++      assert(r==0x7027c || r==0x7017c);map->regs[r/4]=val;
++    }
++   } io{{c.map}};
++   c.dbuf.begun=true;c.dbuf.pipe[0].primary={40,1024};c.dbuf.pipe[0].cursor={0,40};
++   assert(Display13DBUF::resumeProof(io,c.dbuf,0)==Display13DBUF::Status::Complete);
++  }
+   c.engineEnabled=true;c.clockStopped=false;return true;
+  }
+ }*callbackXE;
+@@ -90,10 +143,119 @@
+   assert(xe.restoreDisplay13ResourcesLocked(power,true));
+   assert(enables==oldEnables && map.regs[0x42084/4]==0x123 && c.restoreEpoch==epoch);
+  }
++ // Simulated single eDP firmware scanout. Use production adapter, real
++ // allowlist and caller. Model frame ticks, pipe-off and buffer-idle only.
++ for(unsigned test=0;test<9;++test) {
++  unsigned mode=test<5?test:1;dscFlag=test!=1;hstate=test==5?0:test==6?1:test==7?99:2;
++  Map map;IOWorkLoop loop;XE xe;callbackXE=&xe;
++  alignas(8) uint8_t ctl[0x1c20]{},power[0x80]{};
++  *reinterpret_cast<void**>(ctl+0xe00)=&loop;
++  *reinterpret_cast<void**>(ctl+0xc40)=power;*reinterpret_cast<void**>(ctl+0xc8)=power;*reinterpret_cast<void**>(power+0x10)=ctl;
++  auto &c=display13FBPower;c.~Context();new(&c)Context;c.controller=ctl;c.power=power;c.map=&map;c.workLoop=&loop;
++  c.bridge.begun=true;c.bridge.state.suspended=true;
++  xe.adlnWorkLoopInGate=reinterpret_cast<uintptr_t>(inGate);xe.adlnWorkLoopTryClose=reinterpret_cast<uintptr_t>(tryGate);xe.adlnWorkLoopOpen=reinterpret_cast<uintptr_t>(openGate);
++  auto set=[&](unsigned r,unsigned v){map.regs[r/4]=v;};
++  set(0x45404,0xfc0f);set(0x4438c,3);set(0x42084,0x123);
++  set(0x70008,0xc0000000);set(0x60400,0x8a000102);set(0x64000,0x80000002);
++  set(0x46140,0x10000000);set(0x60540,0x80040300);set(0x70180,0x84000000);
++  set(0x60404,8);set(0x6fa88,mode==2?0:0x80800000);
++  if(mode==3)set(0x60800,0x80000000);
++  flag=mode!=0;stuck=mode==4;parkStatus=parkStage=99;enables=0;reject=false;
++  bool ok=xe.restoreDisplay13ResourcesLocked(power,true);
++  assert(ok==(mode==1) && enables==unsigned(ok) && c.restorePending==!ok);
++  assert(map.regs[0x60404/4]==8 && map.regs[0x42084/4]==(ok?0x40000123:0x123));
++  assert(c.s4DscEpoch==(test==8?1U:0U));
++  if(mode==0)assert(parkStatus==99);
++  if(mode==1)assert(parkStatus==0 && parkStage==9 && display13FBIRQ.rearmPending);
++  if(mode==2 || mode==3)assert(parkStatus==1 && parkStage==0);
++  if(mode==4)assert(parkStatus==3 && parkStage==2);
++  if(mode!=1 && mode!=4)assert(map.regs[0x70180/4]==0x84000000 && map.regs[0x70008/4]==0xc0000000);
++ }
++ // Retained PW1 with a reset DPT selector, inherited eDP and foreign-sized
++ // firmware DDB. Physical mode of the primary and CMTG qualification at
++ // park time are assumptions, not sampled before the first wake callback.
++ for(unsigned route=0;route<3;route++)for(unsigned test=0;test<21;test++) {
++  Map map;IOWorkLoop loop;XE xe;callbackXE=&xe;
++  alignas(8) uint8_t ctl[0x1c20]{},power[0x80]{};
++  *reinterpret_cast<void**>(ctl+0xe00)=&loop;
++  *reinterpret_cast<void**>(ctl+0xc40)=power;*reinterpret_cast<void**>(ctl+0xc8)=power;*reinterpret_cast<void**>(power+0x10)=ctl;
++  IOService fb;void *owner=ctl;memcpy(fb.bytes+0x1d0,&owner,sizeof(owner));
++  auto &c=display13FBPower;c.~Context();new(&c)Context;
++  c.controller=ctl;c.power=power;c.map=&map;c.workLoop=&loop;c.lock=&map;
++  c.bridge.begun=true;c.bridge.bootAdopted=true;c.bootPanel=true;c.bridge.bootPort=0;
++  c.restoreEpoch=4;c.s4DscEpoch=2;c.s4DscReadback=2;
++  c.engineEnabled=test!=1;c.clockStopped=test==1;c.bridge.state.suspended=false;
++  xe.adlnWorkLoopInGate=reinterpret_cast<uintptr_t>(inGate);xe.adlnWorkLoopTryClose=reinterpret_cast<uintptr_t>(tryGate);xe.adlnWorkLoopOpen=reinterpret_cast<uintptr_t>(openGate);
++  auto set=[&](uint32_t r,uint32_t v){map.regs[r/4]=v;};
++  auto firmware=[&](){
++   set(0x45404,0xfc0f);set(0x4438c,0x1c000700);set(0x42084,0);
++   set(0x70008,0xc0000000);set(0x60400,0x8a000102);set(0x64000,0x80000002);
++   set(0x46140,0x10000000);set(0x60540,0x80040300);set(0x70180,0x94000008);
++   set(0x60404,8);set(0x6fa88,0x80800000);set(0x78000,0);set(0x78004,0x80000000);
++   set(0x7027c,0x7ff0000);set(0x7017c,0);set(0x7037c,0);
++  };
++  c.dbuf.selected=1;c.dbuf.mbus=0x1c000700;
++  firmware();sharedFlag=true;flag=true;dscFlag=true;hstate=2;
++  enables=0;reject=false;stuck=false;parkStatus=99;parkStage=99;verifyDDB=true;
++  switch(test){
++   case 2:hstate=0;break;
++   case 3:hstate=1;break;
++   case 4:hstate=99;break;
++   case 5:sharedFlag=false;break;
++   case 6:set(0x42084,0x40000000);break;
++   case 7:set(0x71008,0xc0000000);break;
++   case 8:set(0x60800,0x80000000);break;
++   case 9:set(0x42084,0xffffffff);break;
++   case 10:c.dbuf.updating=1;break;
++   case 11:c.bridge.auxCommands[0]=1;break;
++   case 12:reject=true;break;
++   case 13:set(0x78004,0x80008000);break;
++   case 14:c.bridge.state.faulted=true;break;
++   case 15:set(0x70008,0);set(0x60400,0);set(0x64000,0x80);set(0x60540,0);set(0x70180,0);set(0x7027c,0);break;
++   case 16:dscFlag=false;break;
++   case 17:flag=false;break;
++   case 18:set(0x70180,0x14001008);break;
++   case 19:set(0x70180,0x14001008);set(0x7019c,0x1000);break;
++   case 20:set(0x70180,0x14001008);set(0x70080,1);break;
++  }
++  auto run=[&]() {
++   if(route==0)return xe.restoreDisplay13ResourcesLocked(power,false);
++   if(route==1)return xe.prepareDisplay13Wake(&fb);
++   xe.wrapAlderLakeNEngineEnable(power);return enables!=0;
++  };
++  if((test>=2 && test<=6)||test==16||test==17) {
++   // Non-S4 or opt-out leaves the ordinary native enable path unchanged.
++   verifyDDB=false;
++   assert(run());assert(c.restoreEpoch==4 && parkStatus==99 && enables==(route==2?1U:0U));
++   assert(map.regs[0x7027c/4]==0x7ff0000 && !c.restorePending);
++   continue;
++  }
++  if(test>=7 && test!=12 && test!=15 && test!=18) {
++   const auto old=map.regs;assert(!run());
++   assert(c.restoreEpoch==4 && !enables && parkStatus==99 && old==map.regs);continue;
++  }
++  if(test==12){
++   assert(!run() && !enables && c.s4SharedRetry && c.restorePending && c.restoreEpoch==5);
++   reject=false;
++  }
++  assert(run());assert(enables==1 && !c.restorePending && !c.s4SharedRetry && c.restoreEpoch==5);
++  assert(map.regs[0x42084/4]==0x40000000 && map.regs[0x7027c/4]==0x3ff0028);
++  assert(map.regs[0x7017c/4]==0x270000 && !c.dbuf.restorePending);
++  if(test==15)assert(parkStatus==99 && !c.s4DscEpoch);
++  else assert(parkStatus==0 && parkStage==9 && c.s4DscEpoch==5);
++  // Same S4 still visible: no second park while the next client enters.
++  set(0x70008,0xc0000000);set(0x60400,0x8a000102);
++  assert(xe.prepareDisplay13Wake(&fb) && xe.restoreDisplay13ResourcesLocked(power,true));
++  assert(c.restoreEpoch==5 && enables==1);
++  // Simulate another firmware takeover after a subsequent image restore.
++  firmware();assert(run());assert(c.restoreEpoch==6 && c.s4DscEpoch==6 && enables==2);
++  assert(!c.s4SharedRetry && !c.restorePending && !c.dbuf.restorePending);
++ }
++ puts("PASS S4 retained PW1: power, framebuffer and engine entries, actual DBUF resumeProof, retry and second cycle");
+  puts("PASS production shared restore: stopped consumers, preserved bits, failed GGTT readback blocks engine and retains pending");
+ }
+ '''
+ with tempfile.TemporaryDirectory(prefix='shared-restore-') as d:
+- p=Path(d);(p/'test.cpp').write_text(code.replace('METHOD',method))
++ p=Path(d);(p/'test.cpp').write_text(code.replace('METHOD',method).replace('ADAPTER',adapter))
+  subprocess.run(['clang++','-std=c++17','-O1','-g','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(r/'WhateverXe'),str(p/'test.cpp'),'-o',str(p/'test')],check=True)
+  subprocess.run([str(p/'test')],check=True)
+--- a/tests/fixtures/boot_argument_names.json
++++ b/tests/fixtures/boot_argument_names.json
+@@ -177,5 +177,10 @@
+   "-wex-dc5sleep": [],
+   "-wexpsrdebug": [],
+   "wex-edp-auxbl-min": [],
+-  "wex-psr-idle": []
++  "wex-psr-idle": [],
++  "-wex-s0-csb-resync": [],
++  "-wex-edp-wake-training": [],
++  "-wex-resume-park": [],
++  "-wex-s4-dsc": [],
++  "-wex-s4-shared": []
+ }
+--- a/tests/tgl_csb.cpp
++++ b/tests/tgl_csb.cpp
+@@ -115,6 +115,124 @@
+ 	assert(metadata.semaphoreWaitMode && metadata.waitDetail == 120);
+ }
+ 
++static void s0WakeTests() {
++	struct ModeIO {
++		uint32_t mode {0}, hwspTail {5}, mmioPointer {0x7003U};
++		unsigned writes {}, acquires {};
++		bool mmioTail {false}, rejectWrite {false};
++		void acquire() { ++acquires; }
++		uint32_t readHWSPLastWrite() const { return hwspTail; }
++		uint32_t readMMIOPointer() const { return mmioPointer; }
++		uint32_t readMode() const { return mode; }
++		void writeMode(uint32_t value) {
++			++writes;
++			assert(value == 0x00080008U);
++			if (!rejectWrite) mode = (mode & ~8U) | (value & 8U);
++		}
++	};
++	// TGLCSB::readTail chooses HWSP vs MMIO pointer without extra forcewake.
++	{
++		ModeIO io;
++		assert(readTail(io) == 5 && io.acquires == 0);
++		io.mmioTail = true;
++		assert(readTail(io) == 3 && io.acquires == 1);
++	}
++	// Preserve when GFX_MODE bit 3 is intact and drained state matches snapshot.
++	for (uint32_t idx = 0; idx < Capacity; ++idx) {
++		for (uint32_t active = 0; active <= 1; ++active) {
++			const uint32_t ptr = 0x7000U | (idx << 8) | idx;
++			const WakeBaseline prior {ptr, idx, idx, active, true};
++			const auto plan = planWake(prior, ptr, idx, 8U, idx, active, 8U);
++			assert(plan.action == WakeAction::Preserve && !plan.restoreMode);
++			ModeIO io; io.mode = 8U; uint32_t after = io.mode;
++			assert(ensureCSB12Mode(plan, io, after) && after == 8U && io.writes == 0);
++		}
++	}
++	// Lost GFX_MODE bit 3 on a previously initialized engine re-arms 0x00080008.
++	{
++		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
++		const auto plan = planWake(prior, 0x7303U, 3U, 0U, 3U, 0U, 8U);
++		assert(plan.action == WakeAction::RearmAndInitialize && plan.restoreMode);
++		ModeIO io; io.mode = 0U; uint32_t after = io.mode;
++		assert(ensureCSB12Mode(plan, io, after) && after == 8U && io.writes == 1);
++	}
++	// Regression: render-domain gpuRestart or wake before an engine's first
++	// submission clears GFX_MODE to 0 while modeAtInit is still UINT32_MAX.
++	// planMode/planWake must re-arm bit 3 instead of latching Unavailable.
++	{
++		const auto initPlan = planMode(0U, UINT32_MAX);
++		assert(initPlan.action == WakeAction::RearmAndInitialize && initPlan.restoreMode);
++		ModeIO mio; mio.mode = 0U; uint32_t after = mio.mode;
++		assert(ensureCSB12Mode(initPlan, mio, after) && after == 8U && mio.writes == 1);
++		State state; IO io; fresh(state, io); Consumer accept {io};
++		assert(drain(state, io, accept) == Error::None);
++
++		const WakeBaseline none {};
++		const auto wakePlan = planWake(none, 0x7007U, 11U, 0U, 11U, 0U, UINT32_MAX);
++		assert(wakePlan.action == WakeAction::RearmAndInitialize && wakePlan.restoreMode);
++	}
++	// Hardware rejecting bit-3 write fails ensureCSB12Mode cleanly.
++	{
++		const auto plan = planMode(0U, UINT32_MAX);
++		ModeIO io; io.mode = 0U; io.rejectWrite = true; uint32_t after = io.mode;
++		assert(!ensureCSB12Mode(plan, io, after) && after == 0U && io.writes == 1);
++	}
++	// Explicit non-CSB12 modeAtInit=0 never forces bit 3.
++	{
++		const auto plan = planMode(0U, 0U);
++		assert(plan.action == WakeAction::RearmAndInitialize && !plan.restoreMode);
++		ModeIO io; io.mode = 0U; uint32_t after = io.mode;
++		assert(!ensureCSB12Mode(plan, io, after) && after == 0U && io.writes == 0);
++	}
++	// Unreadable MMIO (mode == UINT32_MAX) never writes modeReg.
++	{
++		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
++		const auto p1 = planMode(UINT32_MAX, 8U);
++		const auto p2 = planWake(prior, 0x7303U, 3U, UINT32_MAX, 3U, 0U, 8U);
++		assert(p1.action == WakeAction::Initialize && !p1.restoreMode);
++		assert(p2.action == WakeAction::Initialize && !p2.restoreMode);
++		ModeIO io; io.mode = UINT32_MAX; uint32_t after = io.mode;
++		assert(!ensureCSB12Mode(p2, io, after) && io.writes == 0);
++	}
++	// Any snapshot mismatch or hardware reset falls back to Initialize.
++	{
++		const WakeBaseline prior {0x7303U, 3U, 3U, 0U, true};
++		assert(planWake({}, 0x7303U, 3U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, UINT32_MAX, 3U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, 0x0F0F0B0BU, 11U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, 0x730CU, 12U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, 0x7303U, 4U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, 0x7303U, 3U, 8U, 4U, 0U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, 0x7303U, 3U, 8U, 3U, 1U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, 0x7303U, 12U, 8U, 3U, 0U, 8U).action == WakeAction::Initialize);
++		assert(planWake(prior, 0x7303U, 3U, 8U, 12U, 0U, 8U).action == WakeAction::Initialize);
++	}
++	// Opt-in same-context ElementComplete (#171 c4): default classify() stays Invalid.
++	{
++		const uint64_t sameCtx = 0x0001000000010000ULL;
++		assert(classify(sameCtx).kind == Kind::Invalid);
++		const auto event = classifyS0(sameCtx);
++		assert(event.kind == Kind::ElementComplete);
++		assert(handlerFor(event) == Handler::ElementSwitch);
++		const auto entry = legacyEntryS0(event);
++		assert((entry.flags & 0x14U) == 0x14U && (entry.flags & 0x8000U) == 0);
++		assert(entry.identity == legacyEntry(event).identity);
++		// Non-zero detail, Sentinel, and idle->idle remain Invalid.
++		for (unsigned detail = 1; detail <= 15; ++detail)
++			assert(classifyS0(sameCtx | (static_cast<uint64_t>(detail) << 32)).kind == Kind::Invalid);
++		assert(classifyS0(Sentinel).kind == Kind::Invalid);
++		assert(classifyS0(0x03FF800003FF8000ULL).kind == Kind::Invalid);
++		// Normal LiteRestore (newQueue=1) and distinct ElementComplete are unchanged.
++		const auto lite = classifyS0(sameCtx | 1ULL);
++		assert(lite.kind == Kind::LiteRestore);
++		assert(legacyEntryS0(lite).flags == legacyEntry(lite).flags);
++		assert((legacyEntryS0(lite).flags & 0x8000U) != 0 && (legacyEntryS0(lite).flags & 4U) == 0);
++		const auto elem = classifyS0(0x0001000000018000ULL);
++		assert(elem.kind == Kind::ElementComplete);
++		assert(legacyEntryS0(elem).flags == legacyEntry(elem).flags);
++	}
++}
++
+ int main(int argc, char **argv) {
+ 	// The external exact-donor audit uses this to compare ABI translation.
+ 	if (argc == 2) {
+@@ -124,6 +242,7 @@
+ 		return 0;
+ 	}
+ 	eventTests();
++	s0WakeTests();
+ 	// Model masked-register semantics, including r89's observed 0x7007.
+ 	// Only documented read/write fields may change. This does not model GPU
+ 	// ring behavior; the predicted HWSP/MMIO alignment needs a live test.
+--- /dev/null
++++ b/tests/tgl_push_wait.py
+@@ -0,0 +1,344 @@
++#!/usr/bin/env python3
++"""Production push entry and native-layout reader against a modeled address space.
++
++Basis: the fixed donor's 512-entry ring, 25,000 sleeps and unchanged native
++push/notify. Hardware retirement and the exact head dependency supply progress;
++other work, changed records or already-reached dependencies cannot buy time.
++Native getStamps, sleeping and the final enqueue are explicit boundaries.
++"""
++from pathlib import Path
++import re,subprocess,tempfile,sys,hashlib
++root=Path(__file__).resolve().parents[1]
++source=(root/'WhateverXe/kern_xe.cpp').read_text()
++wrapper=re.search(r'bool XE::wrapTGLSchedulerPush\(.*?\n}',source,re.S)[0]
++header=(root/'WhateverXe/kern_tgl_push_wait.hpp').read_text()
++call_header=(root/'WhateverXe/kern_xelp_call_target.hpp').read_text()
++fixture=r'''
++#define wait productionWait
++#include "kern_tgl_push_wait.hpp"
++#undef wait
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++#include <functional>
++using event_t=uintptr_t;
++#define THREAD_UNINT 0
++#define THREAD_CONTINUE_NULL nullptr
++constexpr uintptr_t base=0xFFFF900000000000ULL;
++constexpr uintptr_t sched=base,ctx=base+0x10000,state=base+0x20000,owner=base+0x30000;
++constexpr uintptr_t task=base+0x40000,queue=base+0x50000,stream=base+0x60000,stamps=base+0x70000;
++struct Block{uintptr_t address;std::vector<uint8_t> bytes;};
++struct Memory {
++ std::vector<Block> blocks;
++ template<class T>bool read(uintptr_t address,T &value){
++  for(auto &b:blocks)if(address>=b.address&&address-b.address<=b.bytes.size()&&sizeof(T)<=b.bytes.size()-(address-b.address)){
++   memcpy(&value,b.bytes.data()+address-b.address,sizeof(T));return true;
++  }
++  return false;
++ }
++ template<class T>void put(uintptr_t address,T value){
++  for(auto &b:blocks)if(address>=b.address&&address-b.address+sizeof(T)<=b.bytes.size()){
++   memcpy(b.bytes.data()+address-b.address,&value,sizeof(T));return;
++  }
++  assert(false&&"fixture write outside modeled memory");
++ }
++ template<class T>T get(uintptr_t address){T x{};assert(read(address,x));return x;}
++} memory;
++unsigned copyCalls;
++uint64_t nofaultCopy(uint64_t address,uint64_t output,uint64_t size){
++ ++copyCalls;
++ for(auto &b:memory.blocks)if(address>=b.address&&address-b.address<=b.bytes.size()&&size<=b.bytes.size()-(address-b.address)){
++  memcpy((void*)output,b.bytes.data()+address-b.address,size);return size;
++ }
++ return 0;
++}
++uint64_t partialCopy(uint64_t,uint64_t,uint64_t n){return n-1;}
++unsigned step,nativeCalls,nativeEnqueues,expectedSleeps,expectedCalls;bool nativeResult;
++std::function<void(unsigned)> hardware;
++TGLPushWait::Result observed;
++// Test-only recording surrounds the actual policy, preserving its input/result.
++namespace TGLPushWait {
++ template<class Ops> Result wait(Ops &ops) {
++  observed=productionWait(ops);return observed;
++ }
++}
++
++uintptr_t nativeGetStamps(void *p){assert((uintptr_t)p==task);return stamps;}
++struct TGLPushMemory {
++ uintptr_t getter;
++ template<class T>bool read(uintptr_t address,T &value){return memory.read(address,value);}
++ uintptr_t getStamps(uintptr_t p){return getter?reinterpret_cast<uintptr_t(*)(void*)>(getter)((void*)p):0;}
++};
++int assert_wait_timeout(event_t e,int mode,uint32_t interval,uint32_t scale){assert(e&&mode==THREAD_UNINT&&interval==100&&scale==1000);return 0;}
++int thread_block(void *p){assert(!p);++step;assert(step<=expectedSleeps&&"wait exceeded native no-progress allowance");hardware(step);return 0;}
++bool nativePush(void *s,void *c,uint32_t start,uint32_t end,bool first,bool last){
++ assert((uintptr_t)s==sched&&(uintptr_t)c==ctx&&start==0x12345678&&end==0xABCDEF01&&first&&!last);
++ assert(++nativeCalls<=expectedCalls);
++ if(nativeResult){
++  auto retired=memory.get<uint64_t>(queue+0x4000),pushed=memory.get<uint64_t>(queue+0x4048);
++  assert((pushed+1)%512!=retired&&"native enqueue called while valid queue still full");
++  memory.put<uint64_t>(queue+pushed*32,ctx);memory.put<uint32_t>(queue+pushed*32+8,start);
++  memory.put<uint32_t>(queue+pushed*32+12,end);memory.put<uint64_t>(queue+0x4048,(pushed+1)%512);
++  ++nativeEnqueues;
++ }
++ return nativeResult;
++}
++struct XE {
++ uintptr_t orgTGLSchedulerPush=(uintptr_t)nativePush,tglPushGetStamps=(uintptr_t)nativeGetStamps;
++ static bool wrapTGLSchedulerPush(void*,void*,uint32_t,uint32_t,bool,bool);
++} object,*callbackXE=&object;
++#define FunctionCast(f,p) reinterpret_cast<decltype(&f)>(p)
++// WRAPPER
++void reset(bool full=true,uint64_t pushed=10){
++ memory.blocks.clear();for(auto b:std::vector<std::pair<uintptr_t,size_t>>{{sched,0xD00},{ctx,0x100},{state,0x40},{owner,0x200},{task,0x300},{queue,0x4050},{stream,0x1C50},{stamps,4096}})memory.blocks.push_back({b.first,std::vector<uint8_t>(b.second)});
++ memory.put<uintptr_t>(ctx+0xB8,state);memory.put<int32_t>(state+0x20,32);memory.put<uint8_t>(ctx+0x6C,2);
++ memory.put<uintptr_t>(sched+0x10,owner);memory.put<uintptr_t>(owner+0x150,task);
++ memory.put<uintptr_t>(sched+0xAA0+32*8,queue);memory.put<uintptr_t>(sched+0xCA0+2*8,stream);
++ memory.put<uintptr_t>(stream+0x10,owner);memory.put<uintptr_t>(stream+0x20,sched);
++ memory.put<uint64_t>(queue+0x4048,pushed);memory.put<uint64_t>(queue+0x4000,full?(pushed+1)%512:(pushed+20)%512);
++ const auto w=stream+0x1400+32*32;
++ memory.put<uintptr_t>(w,base+0x80000);memory.put<uint32_t>(w+8,0x10000|16);
++ memory.put<uint32_t>(w+12,100);memory.put<uint32_t>(stamps+16*64,1);
++ object.tglPushGetStamps=(uintptr_t)nativeGetStamps;
++ step=nativeCalls=nativeEnqueues=0;hardware=[](unsigned){};observed={};
++}
++void pop(){memory.put<uint64_t>(queue+0x4000,(memory.get<uint64_t>(queue+0x4000)+1)%512);}
++void check(bool result,unsigned sleeps,unsigned calls,bool native=true){
++ expectedSleeps=sleeps;expectedCalls=calls;nativeResult=native;
++ auto r=XE::wrapTGLSchedulerPush((void*)sched,(void*)ctx,0x12345678,0xABCDEF01,true,false);
++ assert(r==result&&step==sleeps&&nativeCalls==calls&&nativeEnqueues==unsigned(calls&&native));
++ if(nativeEnqueues){
++  const auto at=(memory.get<uint64_t>(queue+0x4048)+511)%512;
++  assert(memory.get<uintptr_t>(queue+at*32)==ctx);
++  assert(memory.get<uint32_t>(queue+at*32+8)==0x12345678&&memory.get<uint32_t>(queue+at*32+12)==0xABCDEF01);
++ }
++}
++int main(){unsigned cases=0;
++ reset(false);memory.put<uint64_t>(stamps+8,0x1122334455667788ULL);uint64_t output=0;
++ copyCalls=0;assert(TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,8)&&output==0x1122334455667788ULL&&copyCalls==1);
++ output=0;assert(TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,6)&&output==0x334455667788ULL&&copyCalls==2);
++ copyCalls=0;
++ assert(!TGLPushWait::kernelRead(nofaultCopy,0x600000,&output,8));
++ assert(!TGLPushWait::kernelRead(nofaultCopy,UINT64_MAX-2,&output,8));
++ assert(!TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,0));
++ assert(!TGLPushWait::kernelRead(nofaultCopy,stamps+8,&output,9));
++ assert(!TGLPushWait::kernelRead(nullptr,stamps+8,&output,8));assert(!copyCalls);
++ assert(!TGLPushWait::kernelRead(partialCopy,stamps+8,&output,8));
++ assert(!TGLPushWait::kernelRead(nofaultCopy,base+0xF0000,&output,8));
++ puts("PASS production nofault policy: canonical bounded reads, overflow, missing/partial/unmapped copy rejection");
++
++ for(bool n:{false,true}){reset(false);check(n,0,1,n);++cases;}
++ reset();check(false,25000,0);++cases;
++ reset();hardware=[](unsigned t){if(t==20000||t==40000)memory.put<uint32_t>(stamps+16*64,1+t/20000);if(t==60000)pop();};check(true,60000,1);++cases;
++ reset();hardware=[](unsigned t){if(t==20000)memory.put<uint32_t>(stamps+7*64,99);};check(false,25000,0);++cases;
++ reset();memory.put<uint32_t>(stamps+16*64,100);hardware=[](unsigned t){if(t==20000)memory.put<uint32_t>(stamps+16*64,101);};check(false,25000,0);++cases;
++ reset();hardware=[](unsigned t){if(t==20000){memory.put<uintptr_t>(stream+0x1400+32*32,base+0x81000);memory.put<uint32_t>(stamps+16*64,2);}};check(false,25000,0);++cases;
++ reset();hardware=[](unsigned t){if(t==20000){memory.put<uint32_t>(stream+0x1408+32*32,0x10000|17);memory.put<uint32_t>(stamps+17*64,2);}};check(false,25000,0);++cases;
++ reset();memory.put<uint32_t>(stamps+32*64,10);hardware=[](unsigned t){if(t==20000)memory.put<uint32_t>(stamps+32*64,9);};check(false,25000,0);++cases;
++ reset();memory.put<uint32_t>(stamps+32*64,0xFFFFFFFF);hardware=[](unsigned t){if(t==20000)memory.put<uint32_t>(stamps+32*64,0);if(t==40000)pop();};check(true,40000,1);++cases;
++ reset();memory.put<uint32_t>(stamps+16*64,0xFFFFFFFE);memory.put<uint32_t>(stream+0x140C+32*32,2);hardware=[](unsigned t){if(t==20000)memory.put<uint32_t>(stamps+16*64,0);if(t==40000)pop();};check(true,40000,1);++cases;
++ for(uint64_t pushed:{0ULL,510ULL,511ULL}){reset(true,pushed);hardware=[](unsigned t){if(t==200)pop();};check(true,200,1);++cases;}
++ for(unsigned invalid=0;invalid<9;invalid++){
++  reset();switch(invalid){
++   case 0:memory.put<int32_t>(state+0x20,-1);break;
++   case 1:memory.put<int32_t>(state+0x20,64);break;
++   case 2:memory.put<uint8_t>(ctx+0x6C,5);break;
++   case 3:memory.put<uint64_t>(queue+0x4000,512);break;
++   case 4:memory.put<uintptr_t>(stream+0x10,owner+8);break;
++   case 5:memory.put<uintptr_t>(stream+0x20,sched+8);break;
++   case 6:memory.put<uintptr_t>(ctx+0xB8,base+0xF0000);break;
++   case 7:object.tglPushGetStamps=0;break;
++   case 8:memory.put<uintptr_t>(sched+0xAA0+32*8,0);break;
++  }
++  check(false,0,1,false);++cases;
++ }
++ reset();hardware=[](unsigned t){if(t==20000){memory.put<uint64_t>(queue+0x4000,12);memory.put<uint64_t>(queue+0x4048,11);}if(t==40000)pop();};check(true,40000,1);++cases;
++ reset(true,510);hardware=[](unsigned t){if(t==20000){memory.put<uint64_t>(queue+0x4000,0);memory.put<uint64_t>(queue+0x4048,511);}if(t==40000)pop();};check(true,40000,1);++cases;
++ reset();hardware=[](unsigned t){if(t==20000)memory.put<uintptr_t>(ctx+0xB8,base+0xF0000);};check(false,20000,1,false);++cases;
++ printf("PASS %u production push/queue-consumer cases: retry ownership, dependency and counter wrap, unrelated/reached/changed-head progress, native args/results; hardware/getStamps/sleep are boundaries\n",cases);
++}
++'''
++mutations=[
++ ('no_refresh','header','if(changed)remaining=NativeSleeps;','if(changed)remaining=remaining;'),
++ ('unrelated_progress','header','const uint32_t changed=progress(r.last,next);','const uint32_t changed=1;'),
++ ('changed_head','header','a.head==b.head&&',''),
++ ('past_target','header','!reached(a.observed,a.target)&&',''),
++ ('reject_blit','header','engine>=5','engine>=2'),
++ ('fake_success','wrapper','Decision::NoProgress)return false;','Decision::NoProgress)return true;'),
++ ('arguments','wrapper','scheduler,context,start,end,first,last);','scheduler,context,end,start,first,last);'),
++ ('user_pointer','header','(address>>47)!=0x1FFFF||',''),
++ ('partial_copy','header','output),size)==size;','output),size)>0;'),
++]
++with tempfile.TemporaryDirectory(prefix='tgl-push-wait-') as directory:
++ d=Path(directory)
++ def run(label,h,w):
++  (d/'kern_tgl_push_wait.hpp').write_text(h);cpp=d/(label+'.cpp');exe=d/label
++  cpp.write_text(fixture.replace('// WRAPPER',w))
++  subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(cpp),'-o',str(exe)],check=True)
++  return subprocess.run([str(exe)],text=True,capture_output=True)
++ r=run('production',header,wrapper)
++ if r.returncode: print(r.stdout,r.stderr);raise SystemExit(r.returncode)
++ print(r.stdout,end='')
++ for label,where,old,new in mutations:
++  h,w=header,wrapper;target=h if where=='header' else w;assert target.count(old)==1,(label,target.count(old))
++  if where=='header':h=h.replace(old,new)
++  else:w=w.replace(old,new)
++  r=run(label,h,w);assert r.returncode and 'Assertion failed' in r.stderr,(label,r.stdout,r.stderr)
++  print('DETECTED',label)
++
++if len(sys.argv)>1:
++ donor=Path(sys.argv[1]);data=donor.read_bytes()
++ assert hashlib.sha256(data).hexdigest() in {
++ 'b4893d74f6a52ba01bcf7c18b019445c61f39b754a7cfab62d9d97ff5b5338a0',
++ '630ae465b0d0ea8fad72ad4eb1be3d56da361fe8f4ae69acfd59a125e6831ca1',
++ 'ee7cc11bac5281733239824d71eed6f968bef4e5148395caf3e61407d7f2ce89',
++ '6c8ab6cce50b9529679ee4fdf5b1c37d091677d945076f41cb4b7f8196c51449'}
++ installer=re.search(r'bool XE::installTGLSchedulerPush\(.*?\n}',source,re.S)[0].split('{',1)[1].rsplit('}',1)[0]
++ production_call=re.search(r'const bool pushWaitReady=installTGLSchedulerPush\(patcher,index,address,size\);',source)[0]
++ production_gate=re.search(r'tglAcceleratorReady = resourcesReady &&[^;]+;',source)[0]
++ # These other producer assumptions are explicit in the separate accelerator
++ # resource contract fixture, not generated from the production expression.
++ resources=(root/'tests/accelerator_resources.py').read_text()
++ prerequisites=re.search(r'prerequisites = """(.*?)"""\.split\(\)',resources,re.S)[1].split()
++ modeled='bool resourcesReady=true; bool '+','.join(n+'=true' for n in prerequisites if n!='pushWaitReady')+';'
++ native_fixture=r'''
++#include "kern_tgl_push_wait.hpp"
++#include "kern_xelp_call_target.hpp"
++#include <cassert>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++using mach_vm_address_t=uintptr_t;
++// Platform symbol addresses model the two Mach KPI providers. Their bodies
++// are not executed; KXLD's signed BRANCH relocation is replayed below.
++struct FunctionReference {uintptr_t value{};void *operator&(){return reinterpret_cast<void *>(value);}} assert_wait_timeout,thread_block;
++uintptr_t nativeImage;size_t nativeSpan;bool nofaultMissing=false;
++uint64_t nativeCopy(uint64_t address,uint64_t output,uint64_t size){
++ if(address<nativeImage||address-nativeImage>nativeSpan||size>nativeSpan-(address-nativeImage))return 0;
++ memcpy((void*)output,(const void*)address,size);return size;
++}
++// RAM-image address-space adapter. The production canonical/nofault policy
++// is executed above against a modeled high kernel address space.
++struct TGLPushImportRead {
++ TGLPushWait::NoFaultCopy copy;
++ bool operator()(uintptr_t address,void *out,size_t size)const{return copy&&size&&size<=8&&copy(address,(uintptr_t)out,size)==size;}
++};
++struct KernelPatcher {
++ static constexpr size_t KernelID=SIZE_MAX;
++ enum class Error{NoError,Failed};Error error=Error::NoError;unsigned routes=0,mode=0,wrong=0;
++ Error getError(){return error;}void clearError(){error=Error::NoError;}
++ uintptr_t solveSymbol(size_t index,const char*n){
++  assert(index==KernelID&&!strcmp(n,"_ml_nofault_copy"));return nofaultMissing?0:(uintptr_t)nativeCopy;
++ }
++ template<class T>T solveSymbol(size_t index,const char*n,uintptr_t address,size_t){
++  assert(index==0);
++  if(strstr(n,"IGScheduler54push"))return address+0x38C52+(wrong==1);
++  if(strstr(n,"IGAccelTask9getStamps"))return address+0x8248+(wrong==2);
++  return 0;
++ }
++ struct RouteRequest{const char*symbol;bool(*replacement)(void*,void*,uint32_t,uint32_t,bool,bool);uintptr_t &original;};
++ bool routeMultiple(size_t,RouteRequest*,size_t,uintptr_t,size_t);
++};
++struct OSSerialize{};
++bool published;unsigned publications;
++struct IORegistryEntry{static IORegistryEntry*getRegistryRoot(){static IORegistryEntry r;return &r;}
++ void setProperty(const char*n,bool b){assert(!strcmp(n,"TGLSchedulerPushWaitReady"));published=b;++publications;}};
++template<class T,size_t N>constexpr size_t arrsize(const T(&)[N]){return N;}
++struct XE {
++ uintptr_t tglPushGetStamps=0x123,orgTGLSchedulerPush=0x456;
++ static bool wrapTGLSchedulerPush(void*,void*,uint32_t,uint32_t,bool,bool){return false;}
++ bool tglAcceleratorReady=false;
++ bool installTGLSchedulerPush(KernelPatcher&patcher,size_t index,uintptr_t address,size_t size){
++ // INSTALLER
++ }
++ bool start(KernelPatcher&patcher,uintptr_t address,size_t size){size_t index=0;
++ // MODELED_PREREQUISITES
++ // PRODUCTION_CALL
++ // PRODUCTION_GATE
++ return tglAcceleratorReady;
++ }
++};
++bool KernelPatcher::routeMultiple(size_t index,RouteRequest*r,size_t n,uintptr_t,size_t){
++ assert(!index&&n==1&&!strcmp(r[0].symbol,"__ZN12IGScheduler54pushEP17IGHardwareContextjjbb")&&r[0].replacement==XE::wrapTGLSchedulerPush);++routes;
++ if(mode==1){error=Error::Failed;return false;}r[0].original=0xfeed;
++ if(mode==2){error=Error::Failed;return false;}return true;
++}
++int main(int argc,char**argv){
++ assert(argc==2);FILE*f=fopen(argv[1],"rb");assert(f);fseek(f,0,SEEK_END);size_t size=ftell(f);rewind(f);
++ std::vector<uint8_t> bytes(size+8192);assert(fread(bytes.data(),1,size,f)==size);fclose(f);unsigned cases=0;
++ auto check=[&](bool ready,unsigned wrong,unsigned mode,size_t length){
++  nativeImage=(uintptr_t)bytes.data();nativeSpan=bytes.size();
++  XE x;KernelPatcher p;p.wrong=wrong;p.mode=mode;publications=0;published=!ready;
++  const bool returned=x.start(p,(uintptr_t)bytes.data(),length);assert(returned==ready&&published==ready&&publications==1&&p.error==KernelPatcher::Error::NoError);
++  if(ready)assert(p.routes==1&&x.orgTGLSchedulerPush==0xfeed&&x.tglPushGetStamps==(uintptr_t)bytes.data()+0x8248);
++  else assert(!x.tglPushGetStamps);
++  if(!ready&&!mode)assert(!p.routes&&x.orgTGLSchedulerPush==0x456);
++  ++cases;
++ };
++ auto relocate=[&](uintptr_t first,uintptr_t second){
++  assert_wait_timeout.value=first;thread_block.value=second;
++  for(auto entry:std::vector<std::pair<size_t,uintptr_t>>{{0x38CC5,first},{0x38CCC,second}}){
++   const intptr_t delta=intptr_t(entry.second)-intptr_t((uintptr_t)bytes.data()+entry.first+4);
++   assert(delta>=INT32_MIN&&delta<=INT32_MAX);int32_t value=int32_t(delta);memcpy(bytes.data()+entry.first,&value,4);
++  }
++ };
++ // The original producer assumption (unrelocated zero operands) must fail.
++ assert_wait_timeout.value=(uintptr_t)bytes.data()+0x400000;
++ thread_block.value=(uintptr_t)bytes.data()+0x500000;
++ check(false,0,0,size);
++ relocate((uintptr_t)bytes.data()+0x400000,(uintptr_t)bytes.data()+0x500000);
++ check(true,0,0,size);check(false,1,0,size);check(false,2,0,size);
++ check(false,0,1,size);check(false,0,2,size);check(false,0,0,0x3CA33);
++ // Independently selected consumer ranges for the layout/retry contract.
++ for(auto span:std::vector<std::pair<size_t,size_t>>{{0x38C52,0x38C75},{0x38C75,0x38CA2},{0x38CB5,0x38CD7},{0x38D3B,0x38D4F},{0x3B5F1,0x3B5FD},{0x3B66A,0x3B67A},{0x3B749,0x3B778},{0x2ABDB,0x2ABEE},{0x8248,0x8259},{0x38D8A,0x38D95},{0x3C920,0x3C92E},{0x3C9E9,0x3C9F5}}){
++  for(size_t i=span.first;i<span.second;++i){bytes[i]^=1;check(false,0,0,size);bytes[i]^=1;}
++ }
++ // KC shared stubs/GOT are outside the calling kext's declared extent.
++ auto branch=[&](size_t operand,uintptr_t entry){int64_t delta=int64_t(entry)-int64_t((uintptr_t)bytes.data()+operand+4);assert(delta>=INT32_MIN&&delta<=INT32_MAX);int32_t d=int32_t(delta);memcpy(bytes.data()+operand,&d,4);};
++ auto stub=[&](size_t operand,size_t off,uintptr_t expected){
++  uint8_t *code=bytes.data()+size+off;code[0]=0xFF;code[1]=0x25;int32_t d=10;memcpy(code+2,&d,4);memcpy(code+16,&expected,8);
++  branch(operand,(uintptr_t)code);
++ };
++ stub(0x38CC5,0x100,assert_wait_timeout.value);stub(0x38CCC,0x200,thread_block.value);check(true,0,0,size);
++ nofaultMissing=true;check(false,0,0,size);nofaultMissing=false;
++ bytes[size+0x100]=0x90;check(false,0,0,size);bytes[size+0x100]=0xFF;
++ uintptr_t wrong=thread_block.value;memcpy(bytes.data()+size+0x110,&wrong,8);check(false,0,0,size);
++ memcpy(bytes.data()+size+0x110,&assert_wait_timeout.value,8);
++ int32_t unmapped=0x100000;memcpy(bytes.data()+size+0x102,&unmapped,4);check(false,0,0,size);
++ int32_t mapped=10;memcpy(bytes.data()+size+0x102,&mapped,4);
++ uintptr_t cycle=(uintptr_t)bytes.data()+size+0x100;memcpy(bytes.data()+size+0x110,&cycle,8);check(false,0,0,size);
++ memcpy(bytes.data()+size+0x110,&assert_wait_timeout.value,8);check(true,0,0,size);
++ // Retain admission when both image placement and valid KPI bindings change.
++ relocate((uintptr_t)bytes.data()-0x400000,(uintptr_t)bytes.data()+0x600000);check(true,0,0,size);
++ std::vector<uint8_t> moved=bytes;bytes.swap(moved);
++ relocate((uintptr_t)bytes.data()+0x300000,(uintptr_t)bytes.data()-0x200000);check(true,0,0,size);
++ printf("PASS %u pinned-donor installer cases: queue/stamp/wait ABI guards, exact symbols and both route-failure stages; native execution/kernel write protection/GPU are boundaries\n",cases);
++}
++'''
++ with tempfile.TemporaryDirectory(prefix='tgl-push-native-') as directory:
++  d=Path(directory);cpp=d/'test.cpp';exe=d/'test'
++  (d/'kern_tgl_push_wait.hpp').write_text(header)
++  (d/'kern_xelp_call_target.hpp').write_text(call_header)
++  text=native_fixture.replace('// INSTALLER',installer).replace('// MODELED_PREREQUISITES',modeled).replace('// PRODUCTION_CALL',production_call).replace('// PRODUCTION_GATE',production_gate)
++  cpp.write_text(text)
++  subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(cpp),'-o',str(exe)],check=True)
++  subprocess.run([str(exe),str(donor)],check=True)
++  for label,bad in [('missing_gate',production_gate.replace(' && pushWaitReady','')),('forced_ready','const bool pushWaitReady=true;')]:
++   mutated=text.replace(production_gate,bad) if label=='missing_gate' else text.replace(production_call,bad)
++   cpp.write_text(mutated)
++   subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined',str(cpp),'-o',str(exe)],check=True)
++   r=subprocess.run([str(exe),str(donor)],capture_output=True,text=True)
++   assert r.returncode and 'Assertion failed' in r.stderr,(label,r.stdout,r.stderr)
++   print('DETECTED',label)
++
++  # A correct instruction shape is insufficient when the bound KPI is wrong.
++  assert call_header.count('return target==expected ? target : 0;')==1
++  (d/'kern_xelp_call_target.hpp').write_text(call_header.replace('return target==expected ? target : 0;','return expected;'))
++  cpp.write_text(text)
++  subprocess.run(['clang++','-std=c++14','-O1','-g','-fsanitize=address,undefined',str(cpp),'-o',str(exe)],check=True)
++  r=subprocess.run([str(exe),str(donor)],capture_output=True,text=True)
++  assert r.returncode and 'Assertion failed' in r.stderr,('wrong_callee',r.stdout,r.stderr)
++  print('DETECTED wrong_callee')
+--- a/tests/xelp_forcewake_irq.py
++++ b/tests/xelp_forcewake_irq.py
+@@ -4,7 +4,9 @@
+ """
+ import argparse,ctypes as C,hashlib,mmap,pathlib,struct,subprocess,tempfile,sys,re
+ r=pathlib.Path(__file__).resolve().parents[1]
+-p=argparse.ArgumentParser();p.add_argument('--donor',type=pathlib.Path);a=p.parse_args()
++p=argparse.ArgumentParser();p.add_argument('--donor',type=pathlib.Path)
++p.add_argument('--graphics046',action='store_true',help='replay the signed 0.4.6 accelerator with separate identity and symbol guards')
++a=p.parse_args()
+ s=(r/'WhateverXe/kern_xe.cpp').read_text()
+ start=s.index('void xelpRegularForceWakeProtected(');end=s.index('bool xelpForceWakeIRQSerialize',start);body=s[start:end]
+ # Regression: a shared wrapper must actually be routed for TGL, not only ADL-N.
+@@ -18,7 +20,19 @@
+ if a.donor is None:
+  print('PASS: common TGL/ADL-N routing and exact-entry guards; use --donor for native reentry execution')
+  sys.exit(0)
+-data=a.donor.read_bytes();assert hashlib.sha256(data).hexdigest() in ['890735a93a19d3ddda24ff31bda3075dbd145fb7b26c11769f33c4564a8027ac','bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0']
++data=a.donor.read_bytes()
++if a.graphics046:
++ # 0.4.6 signed Big Sur and Tahoe builds. Constrain both copied ranges,
++ # the whole donor and all three native entry points before the same replay.
++ assert hashlib.sha256(data).hexdigest() in {
++  'b4893d74f6a52ba01bcf7c18b019445c61f39b754a7cfab62d9d97ff5b5338a0',
++  '6c8ab6cce50b9529679ee4fdf5b1c37d091677d945076f41cb4b7f8196c51449'}
++ assert hashlib.sha256(data[0x28c2a:0x28e1a]+data[0x2da26:0x2da6e]).hexdigest()=='5f81d4eee73af225f50001765f8e9ab8774f294bb5b67458b9711b244fc3d20b'
++ syms=subprocess.check_output(['nm','-n',str(a.donor)],text=True).splitlines()
++ for addr,sym in [(0x28c2a,'13SafeForceWakeEbj'),(0x2d5aa,'26SafeForceWakeMultithreadedEbjj'),(0x2da26,'22SafeForceWakeInterruptEbj')]:
++  assert f'{addr:016x} T __ZN16IntelAccelerator{sym}' in syms
++else:
++ assert hashlib.sha256(data).hexdigest() in ['890735a93a19d3ddda24ff31bda3075dbd145fb7b26c11769f33c4564a8027ac','bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0']
+ prologue=bytes.fromhex('554889e541574156415541545350');assert data[0x28c2a:0x28c2a+len(prologue)]==prologue
+ prefix=r'''
+ #include <cstdint>
+--- /dev/null
++++ b/tests/xelp_video_irq.py
+@@ -0,0 +1,409 @@
++"""Production bank installer/IRQ/timer/lifecycle -> exact native dispatch.
++
++Linux v6.12 gen11_gt_engine_identity/reset_one_iir defines selector/latch/W1C
++and bank-unlock order. Fixed Apple donor tables define native event numbers.
++The MMIO model retains late identities, independently latches a bank snapshot,
++and honors per-engine masks. Workloop timers, thread calls, gates and forcewake are modeled;
++this does not establish electrical IRQ behavior or GPU waiter recovery.
++"""
++import hashlib
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++root = Path(__file__).resolve().parents[1]
++donor = Path(sys.argv[1]).resolve()
++image = donor.read_bytes()
++identity = hashlib.sha256(image).hexdigest()
++if identity == '6c8ab6cce50b9529679ee4fdf5b1c37d091677d945076f41cb4b7f8196c51449':
++    # WhateverXe Graphics v0.4.6 Tahoe. The Big Sur replay donor (b4893d74)
++    # has exactly this text and event-table range. Verify the actual symbols
++    # independently of the simulated Lilu resolver before executing its code.
++    assert hashlib.sha256(image[0x1000:0xbebb0]).hexdigest() == 'b9d4ec7e2be7f163091d50dc3f143376bfdc5eb96fab4770fb3d035302675c23'
++    symbols = {}
++    for line in subprocess.check_output(['nm','-n',str(donor)], text=True).splitlines():
++        row = line.split()
++        if len(row)==3 and row[1]=='T':
++            symbols[row[2]]=int(row[0],16)
++    bridge='__ZN17IGInterruptBridge'
++    for addr, name in [(0x4aff0,'22readAndClearInterruptsER8IGBitSetILm46EE'),
++                       (0x4b0c0,'25readAndClearRCSInterruptsER8IGBitSetILm46EEj'),
++                       (0x4b116,'25readAndClearCCSInterruptsER8IGBitSetILm46EEj'),
++                       (0x4b16c,'25readAndClearBCSInterruptsER8IGBitSetILm46EEj'),
++                       (0x4b1c2,'25readAndClearGuCInterruptsER8IGBitSetILm46EEj'),
++                       (0x4b3a0,'17serviceInterruptsERK8IGBitSetILm46EE'),
++                       (0x4b414,'17processInterruptsEv')]:
++        assert symbols[bridge+name] == addr
++    assert symbols['__ZN16IntelAccelerator22SafeForceWakeInterruptEbj'] == 0x2da26
++    print('PASS Tahoe interrupt symbols and reference instructions/event tables')
++else:
++    assert hashlib.sha256(donor.read_bytes()).hexdigest() in {
++        'bd1a21f5e622aadabdab6441f6b5c38ed73fa3053c783fdf0fb7e4b309f273d0',
++        'b4893d74f6a52ba01bcf7c18b019445c61f39b754a7cfab62d9d97ff5b5338a0',
++    }
++source = (root/'WhateverXe/kern_xe.cpp').read_text()
++a = source.index('// XELP video IRQ ownership:')
++b = source.index('\nbool XE::processTGLAccelerator', a)
++glue = source[a:b]
++a = glue.index('struct XELPVideoIRQIO {')
++b = glue.index('\nusing XELPIRQRead', a)
++glue = glue[:a] + glue[b:]
++a = source.index('                // Qualify the complete parent bank owner')
++b = source.index('                if (hostOK && adlnDetected)', a)
++installer = source[a:b]
++a = source.index('void XE::wrapTGLHostIRQClassEnable(')
++b = source.index('\nvoid XE::wrapTGLHostIRQEnable', a)
++lifecycle = source[a:b]
++code = r'''
++#include "kern_xelp_video_irq.hpp"
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++#include <deque>
++#include <map>
++#include <fstream>
++#include <future>
++#include <functional>
++#include <mutex>
++#include <iterator>
++#include <sys/mman.h>
++#include <stdexcept>
++using mach_vm_address_t=uintptr_t;
++static std::map<void *,int> refs;
++struct OSObject {void retain(){++refs[this];} void release(){--refs[this];}};
++struct IOTimerEventSource;
++static std::mutex timerGate;
++static std::function<void()> duringWake,beforeJoin,duringNativeDisable;
++static bool failLoop=false,failTimer=false,failLock=false,failCall=false;
++using IOReturn=int;
++#define OSSafeReleaseNULL(obj) do { if(obj) {obj->release();obj=nullptr;} } while(false)
++struct IOWorkLoop:OSObject {
++ static IOWorkLoop *workLoop();
++ IOTimerEventSource *source=nullptr;
++ int addEventSource(IOTimerEventSource *s){if(failLoop)return 1;source=s;return 0;}
++ int runAction(int (*action)(OSObject *,void *,void *,void *,void *),OSObject *target) {
++  if(beforeJoin)beforeJoin();
++  std::lock_guard<std::mutex> gate(timerGate);
++  return action(target,nullptr,nullptr,nullptr,nullptr);
++ }
++} loop;
++IOWorkLoop *IOWorkLoop::workLoop(){return &loop;}
++struct IOService:OSObject {IOWorkLoop *getWorkLoop(){assert(false && "native IOAccel gate inversion");return &loop;}};
++struct OSSerialize {};
++struct OSData:OSObject {
++ static OSData *withBytes(const void *,size_t){static OSData d;return &d;}
++ bool serialize(OSSerialize *){return true;}
++};
++struct OSSerializer:OSObject {
++ template<class T>static OSSerializer *forTarget(void *,T){static OSSerializer d;return &d;}
++};
++struct IORegistryEntry:IOService {
++ static IORegistryEntry *getRegistryRoot(){static IORegistryEntry d;return &d;}
++ template<class T>void setProperty(const char *,T){}
++};
++constexpr int kIOReturnSuccess=0,kIOTimerEventSourceOptionsPriorityWorkLoop=255;
++struct IOTimerEventSource:OSObject {
++ using Action=void (*)(OSObject *,IOTimerEventSource *);
++ Action action;unsigned ms=0,arms=0;bool enabled=true,scheduled=false;
++ static IOTimerEventSource *timerEventSource(unsigned option,OSObject *,Action a) {
++  assert(option==255);if(failTimer)return nullptr;static IOTimerEventSource s;s.action=a;return &s;
++ }
++ int setTimeoutMS(unsigned delay){assert(loop.source==this);ms=delay;++arms;scheduled=enabled;return 0;}
++ void enable(){enabled=true;}
++ void cancelTimeout(){scheduled=false;}
++ void fire(){std::lock_guard<std::mutex> gate(timerGate);assert(scheduled && loop.source==this);scheduled=false;action(nullptr,this);}
++};
++using thread_call_param_t=void *;
++constexpr unsigned THREAD_CALL_PRIORITY_KERNEL=1, THREAD_CALL_OPTIONS_ONCE=1, kMillisecondScale=1000000;
++struct ThreadCall {
++ void (*callback)(void *,void *);bool scheduled=false;unsigned ms=0,arms=0;
++ void fire(){std::lock_guard<std::mutex> gate(timerGate);assert(scheduled);scheduled=false;callback(nullptr,nullptr);}
++};
++using thread_call_t=ThreadCall *;
++static thread_call_t thread_call_allocate_with_options(void (*fn)(void *,void *),void *,unsigned priority,unsigned options) {
++ assert(priority==THREAD_CALL_PRIORITY_KERNEL && options==THREAD_CALL_OPTIONS_ONCE);
++ static ThreadCall c{fn};return failCall?nullptr:&c;
++}
++static void clock_interval_to_deadline(unsigned ms,unsigned scale,uint64_t *d){assert(scale==kMillisecondScale);*d=ms;}
++static void thread_call_enter_delayed(thread_call_t c,uint64_t d){c->scheduled=true;c->ms=d;++c->arms;}
++static void thread_call_cancel_wait(thread_call_t c){
++ if(beforeJoin)beforeJoin();
++ std::lock_guard<std::mutex> gate(timerGate);
++ c->scheduled=false;
++}
++struct IOSimpleLock {bool held=false;};
++static IOSimpleLock *IOSimpleLockAlloc(){static IOSimpleLock l;return failLock?nullptr:&l;}
++static void IOSimpleLockFree(IOSimpleLock *){}
++static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l){assert(l && !l->held);l->held=true;return 1;}
++static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l,int){assert(l->held);l->held=false;}
++#define PANIC(...) throw std::runtime_error("panic")
++#define SYSLOG(...) ((void)0)
++struct Hardware {
++ uint32_t bank=0,bank0=0,latch=0,mask[3]={0x5a5a0000,0xa5a50000,0x12340000};
++ uint32_t intr[3]={0x111,0x111,0x111};
++ unsigned delay[3]={},polls[3]={},reads=0,acks=0,clears=0,wake=0;
++ unsigned selected=0,ns=0,tick=1000;bool locked=false,stopped=false;
++ std::deque<uint32_t> stale;
++ std::vector<unsigned> choices,order;
++ uint32_t pending()const {return bank&~((mask[0]&0xffff)?1U:0)&~((mask[1]&0xffff)?4U:0)&~((mask[2]&0xffff)?0x80000000U:0);}
++};
++static Hardware *active;
++struct XELPVideoIRQIO {
++ volatile uint8_t *bar;
++ Hardware &h(){return *reinterpret_cast<Hardware *>(const_cast<uint8_t *>(bar));}
++ uint64_t now(){auto &hw=h();hw.ns+=hw.tick;return hw.ns;}
++ uint32_t read(uint32_t reg) {
++  auto &hw=h();assert(!hw.stopped);
++  if(reg==0x190010)return (hw.bank0?1:0)|(hw.pending()?2:0);
++  if(reg==0x190018)return hw.bank0;
++  if(reg==0x19001c){assert(!hw.locked);hw.locked=true;return hw.pending();}
++  if(reg==0x190064) {
++   ++hw.reads;
++   if(hw.latch)return hw.latch;
++   auto n=hw.selected;
++   if(++hw.polls[n]<=hw.delay[n])return 0;
++   if(!hw.stale.empty()){hw.latch=hw.stale.front();hw.stale.pop_front();}
++   else hw.latch=0x80000000U|((n==2?2:1)<<16)|((n==1?2:0)<<20)|hw.intr[n];
++   return hw.latch;
++  }
++  for(unsigned n=0;n<3;++n)if(reg==XELPVideoIRQ::masks[n])return hw.mask[n];
++  assert(false);return 0;
++ }
++ void write(uint32_t reg,uint32_t value) {
++  auto &hw=h();assert(!hw.stopped);
++  if(reg==0x190074) {
++   unsigned n=value==1?0:value==4?1:value==0x80000000U?2:99;
++   assert(n!=99);hw.selected=n;hw.choices.push_back(n);return;
++  }
++  if(reg==0x190064){assert(value==0x80000000U && hw.latch);hw.latch=0;++hw.acks;return;}
++  if(reg==0x19001c){assert(hw.locked);hw.locked=false;hw.bank&=~value;++hw.clears;return;}
++  if(reg==0x190018){hw.order.push_back(4);hw.bank0&=~value;return;}
++  for(unsigned n=0;n<3;++n)if(reg==XELPVideoIRQ::masks[n]){hw.mask[n]=value;return;}
++  assert(false);
++ }
++};
++GLUE
++static void (*routed)(void *,uint64_t *);
++struct KernelPatcher {
++ struct RouteRequest {const char *symbol;decltype(routed) destination;
++  RouteRequest(const char *s,decltype(routed) d):symbol(s),destination(d){} };
++ template<class T>T solveSymbol(size_t,const char *s,uintptr_t a,size_t) {
++  const char *names[]={
++   "__ZN17IGInterruptBridge22readAndClearInterruptsER8IGBitSetILm46EE",
++   "__ZN17IGInterruptBridge25readAndClearRCSInterruptsER8IGBitSetILm46EEj",
++   "__ZN17IGInterruptBridge25readAndClearCCSInterruptsER8IGBitSetILm46EEj",
++   "__ZN17IGInterruptBridge25readAndClearBCSInterruptsER8IGBitSetILm46EEj",
++   "__ZN17IGInterruptBridge25readAndClearGuCInterruptsER8IGBitSetILm46EEj",
++   "__ZN17IGInterruptBridge17serviceInterruptsERK8IGBitSetILm46EE",
++   "__ZN16IntelAccelerator22SafeForceWakeInterruptEbj"};
++  unsigned offsets[]={0x4aff0,0x4b0c0,0x4b116,0x4b16c,0x4b1c2,0x4b3a0,0x2da26};
++  for(unsigned i=0;i<7;++i)if(!strcmp(s,names[i]))return T(a+offsets[i]);assert(false);return 0;
++ }
++ void clearError(){}
++ bool routeMultiple(size_t,RouteRequest *r,unsigned n,uintptr_t,size_t){assert(n==1);routed=r->destination;return true;}
++};
++static bool install(uintptr_t address,size_t size) {
++ KernelPatcher patcher;size_t index=1;bool hostOK=true;
++ INSTALLER
++ return hostOK;
++}
++static void nativeEnable(void *) {for(auto &m:active->mask)m=0;active->latch=0;}
++static void nativeDisable(void *) {
++ if(duringNativeDisable)duringNativeDisable();
++ active->stopped=true;
++}
++struct XE {
++ uintptr_t orgTGLHostIRQClassEnable=(uintptr_t)nativeEnable,orgTGLHostIRQClassDisable=(uintptr_t)nativeDisable;
++ void *tglObservationController=nullptr;
++ static void wrapTGLHostIRQClassEnable(void *);
++ static void wrapTGLHostIRQClassDisable(void *);
++} xe,*callbackXE=&xe;
++static struct {void *owner=nullptr;}tglHost;
++static void *tglFBIRQBegin(unsigned,void *,uintptr_t,uintptr_t){return nullptr;}
++static void tglFBIRQEnd(void *,unsigned){}
++#define FunctionCast(fn,addr) reinterpret_cast<decltype(&fn)>(addr)
++LIFECYCLE
++static std::vector<unsigned> hits;
++static void hit(void *,void *arg){hits.push_back(reinterpret_cast<uintptr_t>(arg));}
++static void bank0(unsigned n,void *,uint64_t *events,uint32_t p){assert(p==0x2008011);active->order.push_back(n);*events|=1ULL<<(n==3?36:6+n);}
++static void rcs(void *b,uint64_t *e,uint32_t p){bank0(0,b,e,p);}
++static void ccs(void *b,uint64_t *e,uint32_t p){bank0(1,b,e,p);}
++static void bcs(void *b,uint64_t *e,uint32_t p){bank0(2,b,e,p);}
++static void guc(void *b,uint64_t *e,uint32_t p){bank0(3,b,e,p);}
++static void wake(void *,bool on,unsigned domains){assert(domains==4);if(on){++active->wake;if(duringWake)duringWake();}else {assert(active->wake);--active->wake;}}
++static void jump(uint8_t *p,uintptr_t target){const uint8_t h[]={0xff,0x25,0,0,0,0};memcpy(p,h,6);memcpy(p+6,&target,8);}
++static constexpr uint64_t Bank0Events=(1ULL<<6)|(1ULL<<7)|(1ULL<<8)|(1ULL<<36);
++static uint64_t expect(unsigned mask){return (mask&1?((1ULL<<3)|(1ULL<<9)|(1ULL<<15)):0)|(mask&4?((1ULL<<4)|(1ULL<<10)|(1ULL<<16)):0)|(mask&0x80000000U?((1ULL<<5)|(1ULL<<11)|(1ULL<<17)):0);}
++static void checkHits(uint64_t expected){uint64_t got=0;for(auto n:hits){assert(!(got&(1ULL<<n)));got|=1ULL<<n;}assert(got==expected);hits.clear();}
++int main(int argc,char **argv) {
++ assert(argc==2 || argc==3);
++ std::ifstream f(argv[1],std::ios::binary);std::vector<char> original((std::istreambuf_iterator<char>(f)),{});
++ auto image=static_cast<uint8_t *>(mmap(nullptr,original.size(),PROT_READ|PROT_WRITE|PROT_EXEC,MAP_ANON|MAP_PRIVATE,-1,0));assert(image!=MAP_FAILED);memcpy(image,original.data(),original.size());
++ auto base=reinterpret_cast<uintptr_t>(image);
++ assert(!install(base,0x4b480) && !routed);
++ image[0x4b0af]^=1;assert(!install(base,original.size()) && !routed);image[0x4b0af]^=1;
++ alignas(8) uint8_t unclaimed[0x20]={};Hardware native;active=&native;
++ failLock=true;assert(install(base,original.size()) && !routed);failLock=false;
++ failTimer=failCall=true;assert(install(base,original.size()) && !routed);
++ XE::wrapTGLHostIRQClassEnable(unclaimed);assert(native.mask[0]==0 && !xelpIRQBridge);
++ failTimer=failCall=false;
++ failLoop=argc==3;
++ assert(install(base,original.size()) && routed && (xelpIRQCall!=nullptr)==failLoop);
++ auto scheduled=[] {return xelpIRQCall?xelpIRQCall->scheduled:xelpIRQTimer->scheduled;};
++ auto armsCount=[] {return xelpIRQCall?xelpIRQCall->arms:xelpIRQTimer->arms;};
++ auto delay=[] {return xelpIRQCall?xelpIRQCall->ms:xelpIRQTimer->ms;};
++ auto fire=[] {if(xelpIRQCall)xelpIRQCall->fire();else xelpIRQTimer->fire();};
++ jump(image+0x4aff0,(uintptr_t)routed);
++ jump(image+0x4b0c0,(uintptr_t)rcs);jump(image+0x4b116,(uintptr_t)ccs);jump(image+0x4b16c,(uintptr_t)bcs);jump(image+0x4b1c2,(uintptr_t)guc);
++ jump(image+0x2da26,(uintptr_t)wake);
++ static uint64_t cookie=42;auto ptr=&cookie;memcpy(image+0xc8200,&ptr,8);
++ assert(!memcmp(image+0xbeb98,"\3\0\0\0\4\0\0\0\17\0\0\0\20\0\0\0\11\0\0\0\12\0\0\0",24));
++ alignas(8)uint8_t owner[0x1310]={},bridge[0x900]={};
++ *reinterpret_cast<void **>(bridge+0x10)=owner;bridge[0x8a8]=1;
++ for(unsigned n=0;n<46;++n){*reinterpret_cast<void **>(bridge+0xc8+n*32)=(void *)hit;*reinterpret_cast<uintptr_t *>(bridge+0xd8+n*32)=n;}
++ auto process=reinterpret_cast<void (*)(void *)>(image+0x4b414);
++ auto start=[&](Hardware &hw,unsigned media=5){
++  *reinterpret_cast<uint64_t *>(owner+0x1300)=media==1?0x2f:media==4?0x37:0x3f;
++  active=&hw;*reinterpret_cast<void **>(owner+0x1240)=&hw;xelpIRQState={};XE::wrapTGLHostIRQClassEnable(bridge);assert(xelpIRQEnabled);};
++ auto stop=[&](){XE::wrapTGLHostIRQClassDisable(bridge);assert(!xelpIRQBridge && !scheduled() && refs[reinterpret_cast<OSObject *>(bridge)]==0);};
++ for(unsigned mask:{0U,1U,4U,5U,0x80000000U,0x80000005U}) {
++  Hardware hw;start(hw);hw.bank=mask;hw.bank0=0x2008011;
++  process(bridge);checkHits(expect(mask)|Bank0Events);assert(!hw.locked && !hw.latch && hw.acks==hw.choices.size());
++  assert(hw.order==std::vector<unsigned>({0,1,2,3,4}));
++  hw.bank=mask;process(bridge);checkHits(expect(mask));assert(!xelpIRQState.pending);stop();
++ }
++ // Delayed DATA_VALID retains the preexisting positive input.
++ {Hardware hw;start(hw);hw.bank=4;hw.delay[1]=12;process(bridge);checkHits(expect(4));assert(hw.reads==13 && !xelpIRQState.pending);stop();}
++ // Either engine times out: preserve the acquired peer, unlock the bank,
++ // quarantine just the unresolved source and retain its notification for retry.
++ for(unsigned failed:{0U,1U,2U}) {
++  Hardware hw;start(hw);hw.bank=0x80000005U;hw.bank0=0x2008011;hw.delay[failed]=~0U;
++  hw.mask[0]=0x5a5a0000;hw.mask[1]=0xa5a50000;hw.mask[2]=0x12340000;
++  process(bridge);checkHits(expect(0x80000005U^XELPVideoIRQ::bits[failed])|Bank0Events);
++  assert(xelpIRQState.pending==XELPVideoIRQ::bits[failed] && xelpIRQState.timeouts==1 && hw.reads<=103 && !hw.locked);
++  assert(hw.mask[failed]==((failed==2?0x12340000U:failed==1?0xa5a50000U:0x5a5a0000U)|0xffff));
++  assert(!hw.pending() && scheduled());
++  // Unrelated render traffic cannot postpone an already armed retry.
++  const auto arms=armsCount();
++  for(unsigned i=0;i<100;++i){hw.bank0=0x2008011;process(bridge);checkHits(Bank0Events);}
++  assert(armsCount()==arms);
++  // A stuck producer reasserts but cannot storm the parent line.
++  hw.bank|=XELPVideoIRQ::bits[failed];assert(!hw.pending());
++  for(unsigned i=0;i<10;++i){auto before=hw.reads;fire();assert(hw.reads-before<=100 && hw.wake==0 && !hw.pending() && delay()<=100);checkHits(0);}
++  assert(delay()==100 && xelpIRQState.pending);
++  hw.delay[failed]=0;fire();checkHits(expect(XELPVideoIRQ::bits[failed]));
++  assert(!xelpIRQState.pending && !scheduled() && xelpIRQState.resolved==1 && !(hw.mask[failed]&0xffff));
++  stop();
++ }
++ // Native getGPUInfo enumeration (also replayed by adlp_video_route_native)
++ // publishes types3/4/5 as 0x2f/0x37/0x3f for physical media masks1/4/5.
++ // A foreign identity from an absent engine must never notify that consumer.
++ for(unsigned media:{1U,4U}) {
++  Hardware hw;start(hw,media);hw.bank=media;
++  hw.stale.push_back(media==1?0x80210111U:0x80010111U);
++  process(bridge);checkHits(expect(media));assert(xelpIRQState.unknown==1 && !xelpIRQState.pending);stop();
++ }
++ // All pending engines can fail together, then recover independently.
++ {Hardware hw;start(hw);hw.bank=0x80000005U;for(auto &d:hw.delay)d=~0U;
++  process(bridge);checkHits(0);assert(xelpIRQState.pending==0x80000005U && hw.reads<=303 && !hw.pending());
++  hw.delay[1]=0;fire();checkHits(expect(4));assert(xelpIRQState.pending==0x80000001U);
++  hw.delay[0]=hw.delay[2]=0;fire();checkHits(expect(0x80000001U));assert(!xelpIRQState.pending);stop();}
++ // A nonadvancing clock still has a read bound. An empty matching identity
++ // releases quarantine without inventing any native notification.
++ {Hardware hw;start(hw);hw.tick=0;hw.bank=4;hw.delay[1]=~0U;process(bridge);assert(hw.reads==4096);checkHits(0);
++  hw.delay[1]=0;hw.intr[1]=0;fire();checkHits(0);assert(!xelpIRQState.pending);stop();}
++ // Stale peer and VECS identities are routed by actual identity, once, before
++ // reselecting the original source. Unknown class/instance never dispatches.
++ for(uint32_t stale:{0x80210111U,0x80020111U,0x80030111U,0x80310111U}) {
++  Hardware hw;start(hw);hw.bank=0x80000005U;hw.stale.push_back(stale);process(bridge);
++  checkHits(expect(0x80000005U));assert(xelpIRQState.foreign==1 && !xelpIRQState.pending && !hw.latch);stop();
++ }
++ // Four foreign identities bound the drain and become a visible obligation.
++ {Hardware hw;start(hw);hw.bank=1;for(unsigned i=0;i<4;++i)hw.stale.push_back(0x80030001U);
++  process(bridge);checkHits(0);assert(xelpIRQState.pending==1 && xelpIRQState.unknown==4 && hw.reads==4);
++  fire();checkHits(expect(1));assert(!xelpIRQState.pending);stop();}
++ // Lifecycle invalidation cancels retry before MMIO becomes unavailable.
++ {Hardware hw;start(hw);hw.bank=4;hw.delay[1]=~0U;process(bridge);checkHits(0);stop();
++  assert(xelpIRQState.retired==1 && !xelpIRQState.pending);xelpIRQRetry(nullptr,xelpIRQTimer);assert(!hw.wake);
++  hw.stopped=false;XE::wrapTGLHostIRQClassEnable(bridge);hw.bank=4;process(bridge);checkHits(0);
++  assert(xelpIRQState.pending==4 && scheduled());
++  hw.delay[1]=0;fire();checkHits(expect(4));assert(!xelpIRQState.pending);stop();}
++ // Forcewake can be in progress on the private loop when class-disable
++ // closes admission. Synchronous cancellation joins that callback. Donor processInterrupts
++ // still sees bridge+0x8a8 set until the outer disable completes.
++ {Hardware hw;start(hw);hw.bank=4;hw.delay[1]=~0U;process(bridge);checkHits(0);
++  const auto reads=hw.reads,arms=armsCount();
++  std::promise<void> inWake,allowReturn;
++  auto release=allowReturn.get_future();
++  duringWake=[&]{inWake.set_value();release.wait();};
++  beforeJoin=[&]{allowReturn.set_value();};
++  duringNativeDisable=[&]{
++   assert(!xelpIRQBridge && !hw.wake);
++   hw.bank0=0x2008011;hw.bank=1;
++   process(bridge);checkHits(Bank0Events);
++   assert(hw.bank==1 && !xelpIRQState.pending);
++  };
++  auto worker=std::async(std::launch::async,[&]{fire();});
++  inWake.get_future().wait();
++  stop();worker.get();
++  assert(hw.reads==reads && armsCount()==arms && !xelpIRQArmed);
++  assert(xelpIRQState.retired==1 && xelpIRQState.resolved==0);
++  duringWake={};beforeJoin={};duringNativeDisable={};
++ }
++ printf("Checked donor dispatch and modeled retry lifecycle (%s)\n",failLoop?"thread call":"workloop");
++}
++'''.replace('GLUE', glue).replace('INSTALLER', installer).replace('LIFECYCLE', lifecycle)
++with tempfile.TemporaryDirectory() as directory:
++    directory = Path(directory)
++    cpp=directory/'test.cpp'
++    cpp.write_text(code)
++    subprocess.run(['clang++','-std=c++17','-I'+str(root/'WhateverXe'),str(cpp),'-o',str(directory/'test')],check=True)
++    for args in ([], ['fail-attachment']):
++        subprocess.run([str(directory/'test'),str(donor),*args],check=True)
++    # Compiled semantic faults must reach and fail behavior assertions. A
++    # compiler failure is not accepted as detecting the intended regression.
++    header=(root/'WhateverXe/kern_xelp_video_irq.hpp').read_text()
++    mutants={
++        'lost_pending': ('s.pending|=bits[n];','s.pending|=0;'),
++        'wrong_consumer': ('dispatch(actual,identity,events);','dispatch(n,identity,events);'),
++        'absent_engine_consumer': ('if(actual>=0 && !(s.present&bits[actual]))actual=-1;', ''),
++        'missing_ack': ('io.write(Identity,Valid);++identities;','++identities;'),
++        'unmasked_storm': ('io.read(masks[n])|0xffffU','io.read(masks[n])'),
++    }
++    for name,(old,new) in mutants.items():
++        assert header.count(old)==1
++        (directory/'kern_xelp_video_irq.hpp').write_text(header.replace(old,new))
++        subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
++        result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True)
++        assert result.returncode and 'Assertion failed:' in result.stderr,(name,result)
++        print('DETECTED',name)
++    (directory/'kern_xelp_video_irq.hpp').write_text(header)
++    assert code.count('if(events)xelpIRQDispatch(bridge,&events);')==1
++    cpp.write_text(code.replace('if(events)xelpIRQDispatch(bridge,&events);','/* lost retry delivery */'))
++    subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
++    result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True)
++    assert result.returncode and 'Assertion failed:' in result.stderr,result
++    print('DETECTED lost_retry_dispatch')
++    # The attachment failure must preserve ownership of the delayed interrupt.
++    old='thread_call_enter_delayed(xelpIRQCall,deadline);'
++    assert code.count(old)==1
++    cpp.write_text(code.replace(old,'/* retry not scheduled */'))
++    subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
++    result=subprocess.run([str(directory/'mutant'),str(donor),'fail-attachment'],capture_output=True,text=True,timeout=15)
++    assert result.returncode and 'scheduled()' in result.stderr,result
++    print('DETECTED lost_fallback_retry')
++    # Both backends must join active work without using the accelerator gate.
++    # The check runs from stop after the callback has entered forcewake.
++    for name,old,new,oracle in [
++        ('native_gate_inversion','else xelpIRQLoop->runAction(xelpIRQCancelTimer,nullptr);','else (*reinterpret_cast<IOService **>(static_cast<uint8_t *>(bridge)+0x10))->getWorkLoop()->runAction(xelpIRQCancelTimer,nullptr);','native IOAccel gate inversion'),
++        ('retry_after_stop','if(xelpIRQEnabled) {','{','hw.reads==reads'),
++        ('late_bank_after_stop','(master&2) && xelpIRQEnabled && xelpIRQBridge==bridge','master&2','got==expected'),
++    ]:
++        assert code.count(old)==1
++        cpp.write_text(code.replace(old,new))
++        subprocess.run(['clang++','-std=c++17','-I'+str(directory),str(cpp),'-o',str(directory/'mutant')],check=True)
++        result=subprocess.run([str(directory/'mutant'),str(donor)],capture_output=True,text=True,timeout=15)
++        assert result.returncode and oracle in result.stderr,(name,result.stderr)
++        print('DETECTED',name)
+--- a/tools/test.py
++++ b/tools/test.py
+@@ -13,7 +13,7 @@
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ PYTHON_TESTS = """
+-tgl_aux_observer tgl_aux_parent tgl_ccs
++tgl_aux_observer tgl_push_wait tgl_aux_parent tgl_ccs
+ tgl_gt2_urb framebuffer_training_registration framebuffer_common display13_shared_registration
+ profile_admission firmware_readout display13_offline adlp_fb_candidate display13_tc_native
+ display13_ddc adlp_load_only small_gt_urb display_backend_dispatch tgl_agdc_port_status
+@@ -51,7 +51,7 @@
+ display13_combo_clock adls_panel_pwm display13_panel_runtime tgl_panel_timing
+ tgl_agdc_port_status tgl_tc_native tgl_tc_mode tgl_mode_native tgl_panel_depth_route
+ adls_donor adls_clock_native""".split()
+-ACCELERATOR_TESTS = """tgl_ccs tgl_completion_cache tgl_cps_color_pipe tgl_ff_dop
++ACCELERATOR_TESTS = """xelp_video_irq tgl_push_wait tgl_ccs tgl_completion_cache tgl_cps_color_pipe tgl_ff_dop
+ tgl_ff_mode tgl_object_preemption tgl_object_selector tgl_render_flush
+ dsi_backing_adapter dsi_backing_native tgl_rpcs_native small_gt_urb
+ tgl_tlb_preparser tgl_semaphore_tlb tgl_iosurface_compression tgl_gt2_urb""".split()
+@@ -105,6 +105,7 @@
+     if args.accelerator:
+         command += ['--donor',str(args.accelerator)]
+     jobs.append(Job('xelp_forcewake_irq_native','binary-check',[('script',command)],('accelerator',)))
++    jobs.append(Job('xelp_forcewake_irq_046_native','binary-check',[('script',command+['--graphics046'])],('accelerator',)))
+     for family, prefix in FAMILIES.items():
+         command = [sys.executable,str(root/'tests'/(prefix+'_pmap.py'))]
+         if family in args.kernels:

@@ -51,7 +51,7 @@
 			<key>Driver Parameters</key>
 			<dict>
 				<key>disableASPM</key>
-				<true/>
+				<false/>
 				<key>enableCSO6</key>
 				<true/>
 				<key>enableEEE</key>

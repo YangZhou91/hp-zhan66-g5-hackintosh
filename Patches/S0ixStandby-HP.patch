@@ -1,0 +1,255 @@
+--- a/Makefile
++++ b/Makefile
+@@ -49,7 +49,7 @@
+ .PHONY: all clean dist
+ all: $(OUT)
+ 
+-$(OBJ)/%.o: $(KEXT)/%.cpp $(KEXT)/$(KEXT).hpp | $(OBJ)
++$(OBJ)/%.o: $(KEXT)/%.cpp $(KEXT)/$(KEXT).hpp $(KEXT)/S0ixResidency.hpp | $(OBJ)
+ 	$(CXX) $(CXXFLAGS) -c $< -o $@
+ $(OBJ)/%.o: $(KEXT)/%.c | $(OBJ)
+ 	$(CC) $(CFLAGS) -c $< -o $@
+--- /dev/null
++++ b/S0ixStandby/S0ixResidency.hpp
+@@ -0,0 +1,28 @@
++// SPDX-License-Identifier: BSD-3-Clause
++#pragma once
++#include <stdint.h>
++
++namespace S0ixResidency {
++constexpr uint32_t deepIdle = 7; // kIOPMSleepTypeDeepIdle
++
++struct Sample {
++	uint64_t ticks, us;
++	bool valid;
++};
++
++// The PMC can lose power across disk hibernation. Never subtract readings
++// from different power epochs, even when the new value exceeds the old one.
++// Keep ordinary wraparound (including a wake reading of 0) in Deep Idle.
++inline Sample record(uint32_t type, uint64_t start, uint64_t end, uint32_t bits,
++                     uint64_t hz, uint64_t &totalUs)
++{
++	if (type != deepIdle || !hz || (bits != 32 && bits != 64))
++		return {};
++	const uint64_t ticks = (end - start) & (bits == 64 ? ~0ULL : 0xFFFFFFFFULL);
++	if (ticks > ~0ULL / 1000000ULL)
++		return {};
++	const uint64_t us = ticks * 1000000ULL / hz;
++	totalUs += us;
++	return {ticks, us, true};
++}
++}
+--- a/S0ixStandby/S0ixStandby.cpp
++++ b/S0ixStandby/S0ixStandby.cpp
+@@ -197,7 +197,7 @@
+ // exit before other wake actions.
+ static const uint32_t kActionPriority = 0x8000;
+ 
+-static const uint32_t kSleepTypeDeepIdle = 7;   // kIOPMSleepTypeDeepIdle
++static const uint32_t kSleepTypeDeepIdle = S0ixResidency::deepIdle;   // kIOPMSleepTypeDeepIdle
+ static const uint16_t kPm1RtcEn = 1u << 10;      // PM1_EN.RTC_EN (ACPI fixed event)
+ static const uint16_t kPm1PwrbtnEn = 1u << 8;    // PM1_EN.PWRBTN_EN / PM1_STS.PWRBTN_STS
+ static const uint8_t  kCmosAie  = 1u << 5;       // RTC register B: alarm interrupt enable
+@@ -674,7 +674,26 @@
+ 
+ bool S0ixStandby::probeDsm()
+ {
+-	bool any = false;
++	if (pmcDump && lps0) {
++        uint8_t id[16];
++        if (guidToBytes("57a6512e-3979-4e9d-9708-ff13b2508972", id)) {
++            OSData *u = OSData::withBytes(id,16);
++            OSNumber *r = OSNumber::withNumber(0ULL,32);
++            OSNumber *f = OSNumber::withNumber(1ULL,32);
++            OSArray *a = OSArray::withCapacity(1);
++            if (u && r && f && a) {
++                OSObject *params[4] = {u,r,f,a}, *obj = nullptr;
++                IOReturn ret = lps0->evaluateObject("_DSM",&obj,params,4);
++                setProperty("LPMR DSM result",(unsigned long long)ret,32);
++                OSData *data = OSDynamicCast(OSData,obj);
++                if (ret == kIOReturnSuccess && data && data->getLength() == 192)
++                    setProperty("BIOS LPMR",data);
++                OSSafeReleaseNULL(obj);
++            }
++            OSSafeReleaseNULL(u); OSSafeReleaseNULL(r); OSSafeReleaseNULL(f); OSSafeReleaseNULL(a);
++        }
++    }
++    bool any = false;
+ 	for (uint32_t f = 0; f < kFamilyCount; f++) {
+ 		uint64_t mask = 0;
+ 		if (callDsm(static_cast<Family>(f), kFnQuery, &mask) == kIOReturnSuccess && (mask & 1)) {
+@@ -2520,6 +2539,44 @@
+ 		if (self->lanPM) self->setupLanPM();
+ 		if (self->lpssPM) self->setupLpssPM();
+ 		if (self->pciDump || self->l12Enabled) self->setupPciDump();
++        // Once in the delayed scan, never in the platform sleep action.
++        if (self->pciDump && self->lps0 && !self->getProperty("RP08 ACPI scan")) {
++            const char *fields[] = {"RD3S","S0WS","RSTS","RSTA","PWRS","PWRA","WAKS","WAKA","CLQS","CLQN","DS4S","RSTP","PWRP","WAKP"};
++            const char *objects[] = {"PPS3","PPS0","_PS3","_PR3","_S0W","RAPR","RAPR._OFF","POFF"};
++            char path[64], key[64];
++            unsigned ok = 0;
++            const IORegistryPlane *plane = IORegistryEntry::getPlane("IOACPIPlane");
++            IORegistryIterator *it = plane ? IORegistryIterator::iterateOver(plane, kIORegistryIterateRecursively) : nullptr;
++            if (it) {
++                while (IORegistryEntry *e = it->getNextObject()) {
++                    IOACPIPlatformDevice *rp = OSDynamicCast(IOACPIPlatformDevice, e);
++                    if (!rp || strcmp(rp->getName(plane),"RP08") || rp->validateObject("Z800") != kIOReturnSuccess) continue;
++                    self->setProperty("RP08 helper found", kOSBooleanTrue);
++                    unsigned idx = 0;
++                    for (const char *name : fields) {
++                        char method[] = "Z800";
++                        method[2] += idx/10; method[3] += idx%10; ++idx;
++                        OSObject *value = nullptr;
++                        IOReturn rc = rp->evaluateObject(method,&value);
++                        OSNumber *num = OSDynamicCast(OSNumber,value);
++                        if (rc == kIOReturnSuccess && !num) rc=kIOReturnUnsupported;
++                        if (num && num->unsigned64BitValue()>0xffffffffULL) rc=kIOReturnNotFound;
++                        snprintf(key,sizeof(key),"RP08 %s%s",name,rc==kIOReturnSuccess ? "" : " read error");
++                        self->setProperty(key,(unsigned long long)(rc==kIOReturnSuccess ? num->unsigned32BitValue() : (UInt32)rc),32);
++                        if (rc==kIOReturnSuccess) ++ok;
++                        OSSafeReleaseNULL(value);
++                    }
++                    break;
++                }
++                it->release();
++            }
++            for (const char *name : objects) {
++                snprintf(path,sizeof(path),"\\_SB.PC00.RP08.%s",name);
++                snprintf(key,sizeof(key),"RP08 %s lookup result",name);
++                self->setProperty(key,(unsigned long long)(UInt32)self->lps0->validateObject(path),32);
++            }
++            self->setProperty("RP08 ACPI scan",(unsigned long long)ok,32);
++        }
+ 		self->publishLog();
+ 		sender->setTimeoutMS(60000);
+ 	}
+@@ -2678,10 +2735,9 @@
+ 	if (pmcHaltValid)
+ 		for (uint32_t i = 0; i < 1024; i++) pmcSnap[i] = pmcAtHalt[i];
+ 	haltValid = gatingValid = pmcHaltValid = pmcActiveValid = false;   // consumed by this cycle
+-	if (counter && counterFreq) {
+-		uint64_t mask = counterBits == 64 ? ~0ULL : 0xFFFFFFFFULL;
+-		totalResidencyUs += ((counterAtWake - counterAtSleep) & mask) * 1000000ULL / counterFreq;
+-	}
++	// Account exactly once at wake, even if a second sleep precedes publish().
++	snap.residency = S0ixResidency::record(snap.sleepType, snap.counterAtSleep,
++	    snap.counterAtWake, counterBits, counter ? counterFreq : 0, totalResidencyUs);
+ 	pendingPublish = true;
+ 	trace(kTraceWakeEnd);
+ 
+@@ -2723,13 +2779,8 @@
+ 	}
+ 	if (d3Unbound) scanUnbound();
+ 
+-	uint64_t ticks = 0, residencyUs = 0;
+-	if (counter) {
+-		uint64_t mask = counterBits == 64 ? ~0ULL : 0xFFFFFFFFULL;
+-		ticks = (snap.counterAtWake - snap.counterAtSleep) & mask;   // handles one wrap
+-		if (counterFreq)
+-			residencyUs = ticks * 1000000ULL / counterFreq;
+-	}
++	const bool deepIdle = snap.sleepType == kSleepTypeDeepIdle;
++	const uint64_t ticks = snap.residency.ticks, residencyUs = snap.residency.us;
+ 
+ 	// Note: XNU rebases mach_absolute_time over Deep Idle (deep_idle_rebase),
+ 	// so this is NOT the wall-clock sleep length; it is reported for reference.
+@@ -2744,6 +2795,7 @@
+ 	publishWakeInfo();
+ 	setProperty("Last sleep type", (unsigned long long)snap.sleepType, 32);
+ 	setProperty("Last DSM entry/exit", snap.sleepType == kSleepTypeDeepIdle && dsmEnabled);
++	setProperty("Last residency valid", snap.residency.valid);
+ 	setProperty("Last residency ticks", (unsigned long long)ticks, 64);
+ 	setProperty("Last residency us", (unsigned long long)residencyUs, 64);
+ 	setProperty("Total residency us", (unsigned long long)totalResidencyUs, 64);
+@@ -2752,7 +2804,16 @@
+ 
+ 	// C-state shares of the sleep: all counters run at TSC rate, and the TSC
+ 	// keeps counting through Deep Idle (unlike rebased mach_absolute_time).
+-	if (cstateMask && snap.tscAtWake > snap.tscAtSleep) {
++	// Do not carry stale per-sleep values past an S4 restore. The raw
++	// snapshots and wake counter are still available for diagnosis.
++	if (!deepIdle) {
++		removeProperty("Last TSC ticks");
++		removeProperty("Last C-state percent");
++		removeProperty("Last 0xE2 at sleep");
++		removeProperty("Last halt TSC ticks");
++		removeProperty("Last halt C-state percent");
++	}
++	if (deepIdle && cstateMask && snap.tscAtWake > snap.tscAtSleep) {
+ 		uint64_t tsc = snap.tscAtWake - snap.tscAtSleep;
+ 		setProperty("Last TSC ticks", (unsigned long long)tsc, 64);
+ 		char e2[48];
+@@ -2777,7 +2838,7 @@
+ 		}
+ 	}
+ 
+-	if (snap.haltValid && snap.tscAtActive > snap.tscAtQuiesce) {
++	if (deepIdle && snap.haltValid && snap.tscAtActive > snap.tscAtQuiesce) {
+ 		uint64_t tsc = snap.tscAtActive - snap.tscAtQuiesce;
+ 		setProperty("Last halt TSC ticks", (unsigned long long)tsc, 64);
+ 		if (OSDictionary *d = OSDictionary::withCapacity(kHaltCount)) {
+@@ -2797,7 +2858,12 @@
+ 		}
+ 	}
+ 	lastResUs = residencyUs;
+-	publishBlockers();
++	if (snap.residency.valid) {
++		publishBlockers();
++	} else {
++		removeProperty("Last SLP_S0 blockers at halt");
++		removeProperty("Last gating status at halt");
++	}
+ 	publishGPU();
+ 	publishDisplay();
+ 	publishLog();
+@@ -2841,7 +2907,7 @@
+ 		         ishDid, snap.ishAckCount, snap.ishFwPre, snap.ishFwPost, snap.ishPmSleep & 3, snap.ishPmSleep);
+ 		setProperty("ISH PCI power state", s);
+ 	}
+-	if (snap.lpmValid) {
++	if (deepIdle && snap.lpmValid) {
+ 		uint32_t d0 = snap.lpmRes0Wake - snap.lpmRes0Sleep;
+ 		uint32_t d3 = snap.lpmRes3Wake - snap.lpmRes3Sleep;
+ 		uint64_t ms0 = (uint64_t)d0 * 1000ULL / 32768ULL;
+@@ -2851,6 +2917,8 @@
+ 		         (unsigned long long)(ms0 / 1000), (unsigned long long)(ms0 % 1000),
+ 		         (unsigned long long)(ms3 / 1000), (unsigned long long)(ms3 % 1000), snap.lpmEn);
+ 		setProperty("Last LPM substates", l);
++	} else {
++		removeProperty("Last LPM substates");
+ 	}
+ 	if (wifiDev) {
+ 		char w[96];
+@@ -2874,6 +2942,11 @@
+ 		snap.pmcActiveValid = false;
+ 	}
+ 
+-	LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
+-	    snap.sleepCount, snap.sleepType, residencyUs, ticks);
++	if (snap.residency.valid) {
++		LOG("wake #%u: sleep type %u, SLP_S0 residency %llu us (%llu ticks)",
++		    snap.sleepCount, snap.sleepType, residencyUs, ticks);
++	} else {
++		LOG("wake #%u: sleep type %u, SLP_S0 excluded (%s)", snap.sleepCount,
++		    snap.sleepType, deepIdle ? "counter unavailable" : "not Deep Idle");
++	}
+ }
+--- a/S0ixStandby/S0ixStandby.hpp
++++ b/S0ixStandby/S0ixStandby.hpp
+@@ -12,6 +12,7 @@
+ #ifndef S0IXSTANDBY_HPP
+ #define S0IXSTANDBY_HPP
+ 
++#include "S0ixResidency.hpp"
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOWorkLoop.h>
+ #include <IOKit/IOTimerEventSource.h>
+@@ -173,6 +174,7 @@
+ 	struct Snapshot {
+ 		uint32_t sleepCount, sleepType;
+ 		uint64_t counterAtSleep, counterAtWake, timeAtSleep, timeAtWake;
++		S0ixResidency::Sample residency;
+ 		uint64_t csAtSleep[kCStateCount], csAtWake[kCStateCount], tscAtSleep, tscAtWake, e2AtSleep;
+ 		bool haltValid;
+ 		uint64_t haltAtQuiesce[kHaltCount], haltAtActive[kHaltCount], tscAtQuiesce, tscAtActive;
